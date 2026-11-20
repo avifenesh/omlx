@@ -48,6 +48,8 @@ TARGET_LAYERS = 6
 TARGET_LAYER_IDS = [1, 3, 5]
 WINDOW = 12
 BLOCK = 4
+# The tiny drafter's ring keeps WINDOW - 1 context rows.
+RING = WINDOW - 1
 
 
 def _tiny_params(**overrides):
@@ -2035,3 +2037,67 @@ def test_context_store_names_a_drafter_with_packed_projections(
     store = drafter.context_store()
     assert store is not None
     assert not drafter._store_failed
+
+
+def test_request_finished_at_its_first_token_keeps_its_prompt_window():
+    """A request that stops at its first token never drafts, so its prefill
+    captures were never projected. Its prompt window is still kept for a
+    prefix hit and drafts like a drafter that saw the raw captures."""
+    raw = _captured(15, seed=31)
+    rows = lambda lo, hi: [layer[:, lo:hi] for layer in raw]  # noqa: E731
+    tokens = list(range(80, 100))
+
+    drafter = _tiny_drafter()
+    # No row was ever bound: the request finished before its first draft.
+    drafter.seed_request("a", rows(0, 13), position=0)
+    drafter.release_request("a", tokens)
+
+    prompt = tokens[:13] + [1, 2]
+    assert drafter.available_context(prompt, 13) == RING
+    assert drafter.prepare_request("b", prompt, 13) == RING
+    drafter.seed_request("b", rows(13, 14), position=13)
+    drafter.bind_uid("b", 2)
+    restored_drafts = _draft_one(drafter, 2, rows(14, 15), 7)
+
+    reference = _tiny_drafter()
+    reference.seed(9, rows(0, 14))
+    assert restored_drafts == _draft_one(reference, 9, rows(14, 15), 7)
+
+
+def test_bound_request_finished_before_drafting_keeps_its_prompt_window():
+    """A bound row whose request finished before any draft cycle (the batch
+    removed it first) keeps its queued captures as the prompt window."""
+    raw = _captured(13, seed=32)
+    tokens = list(range(80, 100))
+    drafter = _tiny_drafter()
+    drafter.seed_request("a", raw, position=0)
+    drafter.bind_uid("a", 1)
+    drafter.release([1])
+    drafter.release_request("a", tokens)
+    kept = drafter._kept["a"]
+    assert (kept.end, kept.context.shape[1]) == (13, RING)
+    assert not drafter._released
+
+
+def test_undrafted_prompt_window_goes_to_the_context_store(monkeypatch, tmp_path):
+    """The prompt window of a request that finished at its first token is
+    written to disk, so a later drafter (another server) restores it."""
+    raw = _captured(13, seed=33)
+    tokens = list(range(80, 100))
+    first = _stored_drafter(monkeypatch, tmp_path)
+    first.seed_request("a", raw, position=0)
+    first.release_request("a", tokens)
+    first.context_store().flush()
+    assert len(first.context_store()) == 1
+
+    second = _stored_drafter(monkeypatch, tmp_path)
+    assert second.available_context(tokens[:13] + [1, 2], 13) == RING
+
+
+def test_short_undrafted_window_is_not_kept():
+    """Fewer captured rows than half a ring are not worth a hit's restore,
+    the same rule a drafted prompt window follows."""
+    drafter = _tiny_drafter()
+    drafter.seed_request("a", _captured(RING // 2 - 1, seed=34), position=20)
+    drafter.release_request("a", list(range(40)))
+    assert "a" not in drafter._kept

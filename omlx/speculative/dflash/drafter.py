@@ -122,6 +122,17 @@ def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
     return mx.concatenate(list(captured), axis=-1)
 
 
+def _rows_in(captures: Sequence[mx.array]) -> int:
+    return sum(int(part.shape[1]) for part in captures)
+
+
+def _unfed_of(row: "_RowContext"):
+    """``(None, captures, end)`` for a row that only holds queued captures."""
+    if row.history or not row.pending or row.end is None or row.restored is not None:
+        return None
+    return (None, list(row.pending), int(row.end))
+
+
 class DFlashDrafter:
     """Row-wise DFlash drafting against per-request context caches."""
 
@@ -581,11 +592,15 @@ class DFlashDrafter:
         self, request_id: str, tokens: Sequence[int] | None = None
     ) -> None:
         """Forget a request; with its ``tokens``, keep its context for hits."""
-        self._request_seeds.pop(request_id, None)
-        self._request_starts.pop(request_id, None)
+        seeds = self._request_seeds.pop(request_id, None)
+        start = self._request_starts.pop(request_id, None)
         self._request_restored.pop(request_id, None)
         uid = self._request_uids.pop(request_id, None)
         if uid is None:
+            # Finished before it got a row (a request that stops at its first
+            # token): its prefill captures are the prompt's window.
+            if tokens is not None and seeds and start is not None:
+                self._keep_unfed(request_id, tokens, seeds, start)
             return
         self._uid_requests.pop(uid, None)
         released = self._released.pop(uid, None)
@@ -594,9 +609,16 @@ class DFlashDrafter:
         row = self._rows.get(uid)
         if row is not None:
             released = (
-                (row.history, row.history_end, row.snapshot) if row.history else None
+                (row.history, row.history_end, row.snapshot)
+                if row.history
+                else _unfed_of(row)
             )
         if released is None:
+            return
+        if released[0] is None:
+            # Bound but never drafted: nothing was projected yet.
+            _, captures, end = released
+            self._keep_unfed(request_id, tokens, captures, end - _rows_in(captures))
             return
         history, end, snapshot = released
         if snapshot is not None:
@@ -650,8 +672,12 @@ class DFlashDrafter:
                 continue
             self._detach_cohort()
             # Keep the context only while its request can still claim it.
-            if row.history and uid in self._uid_requests:
-                self._released[uid] = (row.history, row.history_end, row.snapshot)
+            if uid in self._uid_requests and (row.history or _unfed_of(row)):
+                self._released[uid] = (
+                    (row.history, row.history_end, row.snapshot)
+                    if row.history
+                    else _unfed_of(row)
+                )
                 while len(self._released) > _RELEASED_ROWS:
                     self._released.popitem(last=False)
 
@@ -695,6 +721,43 @@ class DFlashDrafter:
         row.history_len += int(context.shape[1])
         while row.history_len - int(row.history[0].shape[1]) >= self.ring_slots:
             row.history_len -= int(row.history.pop(0).shape[1])
+
+    def _keep_unfed(
+        self,
+        request_id: str,
+        tokens: Sequence[int],
+        captures: Sequence[mx.array],
+        start: int,
+    ) -> None:
+        """Project and keep the window of a request that finished undrafted.
+
+        Its prefill captures were queued but never projected, because no draft
+        cycle ran. At least half a ring of rows is kept, as for a drafted
+        request; a long prompt's window also goes to the context store.
+        """
+        end = int(start) + _rows_in(captures)
+        if end > len(tokens):
+            return
+        raw = captures[0] if len(captures) == 1 else mx.concatenate(list(captures), axis=1)
+        if int(raw.shape[1]) > self.ring_slots:
+            raw = raw[:, -self.ring_slots :]
+        if 2 * int(raw.shape[1]) < self.ring_slots:
+            return
+        context = mx.contiguous(variants.project_context(self.model, raw))
+        mx.async_eval(context)
+        self._kept[request_id] = _KeptContext(
+            tokens=list(tokens[:end]),
+            context=context,
+            end=end,
+        )
+        while len(self._kept) > _KEPT_REQUESTS:
+            self._kept.popitem(last=False)
+        if (
+            end >= context_store.min_prompt_tokens()
+            and self.store_namespace is not None
+            and context_store.store_enabled()
+        ):
+            self._store_context(tokens, context, end)
 
     def _store_context(self, tokens: Sequence[int], context: mx.array, end: int) -> None:
         store = self.context_store()
