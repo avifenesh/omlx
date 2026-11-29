@@ -809,6 +809,34 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
 
 
+def test_rows_that_end_apart_keep_their_ends_through_a_kept_view():
+    def kv(rows, length, seed):
+        shape = (rows, 2, length, 32)
+        return random(shape, seed=seed), random(shape, seed=seed + 100)
+
+    batch = BatchAffine8KVCache([0, 0, 0])
+    references = [Affine8KVCache() for _ in range(3)]
+    for cycle, drops in enumerate(([0, 0, 0], [3, 0, 2], [1, 2, 1])):
+        keys, values = kv(3, 4, cycle)
+        batch.update_and_fetch(keys, values)
+        batch.trim_rows(drops)
+        for row, drop in enumerate(drops):
+            references[row].update_and_fetch(
+                keys[row : row + 1, :, : 4 - drop], values[row : row + 1, :, : 4 - drop]
+            )
+    batch.filter([1, 2])
+    assert batch._rows_view and batch._row_ends == [10, 9]
+    keys, values = kv(2, 1, 9)
+    batch.update_and_fetch(keys, values)
+    for row, reference in zip((0, 1), references[1:]):
+        reference.update_and_fetch(keys[row : row + 1], values[row : row + 1])
+    assert not batch._rows_view
+    for row, reference in zip((0, 1), references[1:]):
+        for got, want in zip(batch.extract(row).state, reference.state):
+            assert mx.array_equal(got.norms, want.norms).item()
+            assert mx.array_equal(got.indices, want.indices).item()
+
+
 def test_joining_rows_that_end_apart_takes_no_more_memory_than_aligned_rows():
     def joined_peak(drops):
         shape = (3, 4, 4096, 128)
