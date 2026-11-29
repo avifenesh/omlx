@@ -844,8 +844,12 @@ def _patch_update_eval_policy() -> None:
         self.offset = new_end
         self._cached_state = None
         self._cached_state_offset = -1
-        if n_new > _DECODE_MULTIROW_MAX_Q_LEN or (self.offset % 50 == 0):
+        if n_new > _DECODE_MULTIROW_MAX_Q_LEN:
             mx.eval(self.keys, self.values)
+        elif self.offset % 50 == 0:
+            # Upstream's periodic bound on the state's update chain, queued so
+            # a decode step does not wait for the GPU at every layer.
+            mx.async_eval(self.keys, self.values)
         ks, vs = self.state
         return (
             _tq._QuantizedStateProxy(ks, self.offset, n_heads),
