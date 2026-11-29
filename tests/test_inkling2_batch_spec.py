@@ -376,3 +376,25 @@ def test_decode_projection_rows_have_the_same_bits_at_every_row_count():
         x, proj.weight, proj.scales, proj.biases, group_size=64, bits=8
     )
     assert mx.abs(alone - stock).max().item() <= 2e-2 * mx.abs(stock).max().item()
+
+
+def test_an_extracted_window_row_holds_only_its_own_keys():
+    # A finished row's store payload must not keep the batch's window buffers.
+    model = _bf16(
+        _inkling2_tiny(
+            sliding_window_size=256, rel_extent=16, head_dim=128, **_TINY_PLAIN
+        )
+    )
+    ids = mx.random.randint(0, _FIRST_CONTROL, (3, 600))
+    cache = _prefilled(model, ids, (400, 330, 470))
+    states = [e for e in cache if isinstance(e, windows.ArraysCache)]
+    batch = sum(c.nbytes for state in states for c in state.cache if c is not None)
+    rows = [state.extract(1) for state in states]
+    mx.eval([row.cache for row in rows])
+    own = sum(c.nbytes for row in rows for c in row.cache if c is not None)
+    del cache, states
+    mx.synchronize()
+    held = mx.get_active_memory()
+    del rows
+    mx.synchronize()
+    assert held - mx.get_active_memory() < own + (batch - own) // 2
