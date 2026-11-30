@@ -34,6 +34,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 from ...custom_kernels import nax_skinny_qmm
 from ...custom_kernels.nax import is_nax_available
 from .. import row_exact_gemv
+from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from ..qwen35_verify_qmm import is_row_exact_armed, row_exact_armed, verify_qmm_armed
 from . import cache as windows
@@ -247,11 +248,6 @@ def _softcapped_swiglu(
     return out.astype(dtype)
 
 
-def _gather_sort(x, indices):
-    x_tok, row_map, idx, inv_order = sort_routes(x, indices)
-    return x_tok[row_map], idx, inv_order
-
-
 def _scatter_unsort(x, inv_order, shape):
     return mx.unflatten(x[inv_order], 0, shape)
 
@@ -361,7 +357,21 @@ class ExpertProj(nn.Module):
             return None
         return self.global_scale[idx] * (1.0 / _NVFP4_DENOMINATOR)
 
-    def __call__(self, x, idx, sorted_indices):
+    def __call__(self, x, idx, sorted_indices, token_rows=None):
+        """``token_rows`` = ``(x_tok, row_map)`` with ``x == x_tok[row_map]``
+        lets the sorted kernel read the rows in place."""
+        if token_rows is not None and not self.scales_in_kernel(x.dtype):
+            return sorted_gather_qmm_rows(
+                x,
+                *token_rows,
+                self.weight,
+                self.scales,
+                self.get("biases"),
+                idx,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+            )
         extra = {}
         if self.scales_in_kernel(x.dtype):
             extra["global_scale"] = self.global_scale
@@ -487,9 +497,11 @@ class Inkling2Experts(nn.Module):
             z = expert_mma.gather(self.w2, act, 1, routing).reshape(*inds.shape, -1)
             return (z, None) if sorted_rows else z
         idx = inds
-        inv = None
+        inv = token_rows = None
         if do_sort:
-            xe, idx, inv = _gather_sort(xe, inds)
+            x_tok, row_map, idx, inv = sort_routes(xe, inds)
+            xe = x_tok[row_map]
+            token_rows = (x_tok, row_map)
         if fused:
             pairs = inds.reshape(-1)
             groups = None
@@ -499,7 +511,7 @@ class Inkling2Experts(nn.Module):
                 self.w13, x, pairs, inds.shape[-1], groups
             ).reshape(*inds.shape, 1, -1)
         else:
-            y = self.w13(xe, idx, do_sort)
+            y = self.w13(xe, idx, do_sort, token_rows)
         if s13 is None or do_sort:
             s13 = self.w13.post_scale(idx, xe.dtype)
         if s13 is not None:
