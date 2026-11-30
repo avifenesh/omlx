@@ -2010,7 +2010,7 @@ def test_restored_tq_prefix_dense_dtype_follows_quantized_embedding(restored_pre
     assert decode_cache[0] is restored
 
 
-def test_decode_appends_queue_the_periodic_state_eval(monkeypatch):
+def test_cache_appends_queue_their_state_eval(monkeypatch):
     from omlx.patches import turboquant_attention as tq_attention
 
     tq_attention.apply_turboquant_attention_patch()
@@ -2030,4 +2030,4 @@ def test_decode_appends_queue_the_periodic_state_eval(monkeypatch):
     tq.update_and_fetch(
         mx.random.normal((1, 2, 16, 32)), mx.random.normal((1, 2, 16, 32))
     )
-    assert blocking == [67]
+    assert (blocking, queued) == ([], [50, 67])
