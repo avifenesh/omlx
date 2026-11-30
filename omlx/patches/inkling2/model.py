@@ -34,6 +34,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 from ...custom_kernels import nax_skinny_qmm
 from ...custom_kernels.nax import is_nax_available
 from .. import row_exact_gemv
+from ..moe_routes import sort_routes
 from ..qwen35_verify_qmm import is_row_exact_armed, row_exact_armed, verify_qmm_armed
 from . import cache as windows
 from . import expert_mma, fused, kernels, loopcd, verify_experts
@@ -247,11 +248,8 @@ def _softcapped_swiglu(
 
 
 def _gather_sort(x, indices):
-    *_, m = indices.shape
-    indices = indices.flatten()
-    order = mx.argsort(indices)
-    inv_order = mx.argsort(order)
-    return x.flatten(0, -3)[order // m], indices[order], inv_order
+    x_tok, row_map, idx, inv_order = sort_routes(x, indices)
+    return x_tok[row_map], idx, inv_order
 
 
 def _scatter_unsort(x, inv_order, shape):
