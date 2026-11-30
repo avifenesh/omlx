@@ -415,17 +415,22 @@ class Inkling2Experts(nn.Module):
         inds: mx.array,
         weights: mx.array,
         s13: mx.array | None = None,
+        sorted_rows: bool = False,
     ):
         """The routed expert outputs [N, K, H] and their FP32 weights [N, K]
         (NVFP4 tensor scale included), before ``moe_sum``. With ``s13`` (each
-        route's w13 tensor scale) ``weights`` already carry the w2 one."""
-        z = self.routes(x, inds, s13=s13)
-        if s13 is not None:
-            return z, weights
-        s2 = self.w2.post_scale(inds, z.dtype)
-        if s2 is not None:
-            weights = weights * s2
-        return z, weights
+        route's w13 tensor scale) ``weights`` already carry the w2 one. With
+        ``sorted_rows`` also the row of each route in the outputs (see
+        ``routes``)."""
+        z = self.routes(x, inds, s13=s13, sorted_rows=sorted_rows)
+        rows = None
+        if sorted_rows:
+            z, rows = z
+        if s13 is None:
+            s2 = self.w2.post_scale(inds, z.dtype)
+            if s2 is not None:
+                weights = weights * s2
+        return (z, weights, rows) if sorted_rows else (z, weights)
 
     def routes(
         self,
@@ -433,8 +438,13 @@ class Inkling2Experts(nn.Module):
         inds: mx.array,
         call: tuple[int, int, int] | None = None,
         s13: mx.array | None = None,
-    ) -> mx.array:
+        sorted_rows: bool = False,
+    ):
         """Unweighted per-route outputs ``[..., k, H]`` (before the w2 post-scale).
+
+        With ``sorted_rows`` returns ``(z, rows)``: when the routes were sorted
+        by expert, ``z`` stays in that order (``[routes, 1, H]``) and ``rows``
+        is each route's row in it, else ``rows`` is None.
 
         The kernel is picked for ``call`` = (routes, rows, experts), by default
         ``inds`` and this stack's expert count. Expert offload passes its whole
@@ -474,8 +484,8 @@ class Inkling2Experts(nn.Module):
             routing = expert_mma.plan(pairs, self.w13.weight.shape[0])
             y = expert_mma.gather(self.w13, x, inds.shape[-1], routing)
             act = _softcapped_swiglu(y[:, 0::2], y[:, 1::2], self._gcap, self._ucap)
-            z = expert_mma.gather(self.w2, act, 1, routing)
-            return z.reshape(*inds.shape, -1)
+            z = expert_mma.gather(self.w2, act, 1, routing).reshape(*inds.shape, -1)
+            return (z, None) if sorted_rows else z
         idx = inds
         inv = None
         if do_sort:
@@ -503,9 +513,12 @@ class Inkling2Experts(nn.Module):
             ).reshape(*inds.shape, 1, -1)
         else:
             z = self.w2(act, idx, do_sort)
+        if do_sort and sorted_rows:
+            return z, inv
         if do_sort:
             z = _scatter_unsort(z, inv, inds.shape)
-        return z.squeeze(-2)
+        z = z.squeeze(-2)
+        return (z, None) if sorted_rows else z
 
 
 def moe_sum(z: mx.array, weights: mx.array) -> mx.array:
@@ -543,15 +556,24 @@ class Inkling2MoE(nn.Module):
         ``x32``, when given, is ``x.astype(float32)`` already computed."""
         return moe_sum(*self.unreduced(x, x32))
 
-    def unreduced(self, x: mx.array, x32: mx.array | None = None):
-        """Expert outputs [..., K, H] and weights [..., K] before their sum."""
+    def unreduced(
+        self, x: mx.array, x32: mx.array | None = None, sorted_rows: bool = False
+    ):
+        """Expert outputs [..., K, H] and weights [..., K] before their sum.
+        With ``sorted_rows`` also each route's row in the outputs, which then
+        may stay in expert order (``Inkling2Experts.routes``)."""
         shape = x.shape
         flat = x.reshape(-1, shape[-1])
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
         routed = self.route(flat, x32, self.experts.tensor_scales(x.dtype))
-        z, w = self.experts.unreduced(flat, *routed)
-        return z.reshape(*shape[:-1], *z.shape[-2:]), w.reshape(*shape[:-1], -1)
+        out = self.experts.unreduced(flat, *routed, sorted_rows=sorted_rows)
+        z, w = out[:2]
+        w = w.reshape(*shape[:-1], -1)
+        if sorted_rows and out[2] is not None:
+            return z, w, out[2]
+        z = z.reshape(*shape[:-1], *z.shape[-2:])
+        return (z, w, None) if sorted_rows else (z, w)
 
 
 class AttnResQuery(nn.Module):
@@ -1153,8 +1175,8 @@ class Inkling2Layer(nn.Module):
 
     def _post(self, out, gate, h, mlp_blocks, s2, s3, messages=None):
         residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)
-        z, zw = self.mlp.unreduced(x, x32)
-        h, s3 = self._post_mlp(residual, z, zw, s3, h)
+        z, zw, rows = self.mlp.unreduced(x, x32, sorted_rows=True)
+        h, s3 = self._post_mlp(residual, z, zw, s3, h, rows)
         return h, s2, s3
 
     def _post_attn(self, out, gate, h, mlp_blocks, s2, messages=None):
@@ -1218,11 +1240,14 @@ class Inkling2Layer(nn.Module):
                 x, x32 = _norm(self.mlp_norm, y).astype(h.dtype), None
         return residual, x, x32, s2
 
-    def _post_mlp(self, residual, z, zw, s3, h):
+    def _post_mlp(self, residual, z, zw, s3, h, rows=None):
+        """``rows``: each route's row in ``z`` when ``z`` is in expert order."""
         conv = kernels.moe_short_conv(
-            z, zw, self.mlp_conv, s3, self._conv_scale, residual, h.dtype
+            z, zw, self.mlp_conv, s3, self._conv_scale, residual, h.dtype, rows
         )
         if conv is None:
+            if rows is not None:
+                z = _scatter_unsort(z, rows, zw.shape).squeeze(-2)
             conv = kernels.short_conv(
                 moe_sum(z, zw),
                 self.mlp_conv,
