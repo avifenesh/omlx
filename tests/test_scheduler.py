@@ -3920,6 +3920,35 @@ class TestSchedulerBoundarySnapshots:
             (4, 6), list(range(9)), stop_at_generation_prompt=False
         ) == (4, None, False)
 
+    def test_prompt_tail_survives_a_later_decode_boundary(
+        self, mock_model, mock_tokenizer
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        request = Request(
+            request_id="crossed", prompt="hello", sampling_params=SamplingParams()
+        )
+        request.prompt_token_ids = list(range(8))
+        request.generation_prompt_start = 7
+        request.generation_prompt_persists = True
+        scheduler.requests[request.request_id] = request
+        scheduler._boundary_cache_snapshots[request.request_id] = {
+            n: (scheduler._PREFILL_SNAPSHOT_MARKER, [{"state": (n,)}])
+            for n in (4, 7, 8)
+        }
+
+        tokens, _, _, provider = scheduler._get_boundary_store_override(
+            request.request_id, list(range(10))
+        )
+        assert tokens == list(range(8))
+        assert provider.tail_terminal_token_count is None
+        reusable, _, _, tail = scheduler._prepare_system_prefix_store(
+            request, [], len(tokens)
+        )
+        assert reusable == list(range(7))
+        assert tail.tail_terminal_token_count == 7
+        assert scheduler._prepare_system_prefix_store(request, [], 7) is None
+
     def test_boundary_override_prefers_aligned_snapshot_past_tail(
         self, mock_model, mock_tokenizer
     ):

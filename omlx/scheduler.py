@@ -3333,17 +3333,24 @@ class Scheduler:
                 self.block_aware_cache.clear_request_entry(request_id)
 
     def _prepare_system_prefix_store(
-        self, request: "Request", full_cache: list[Any]
+        self, request: "Request", full_cache: list[Any], stored_tokens: int
     ) -> tuple[list[int], list[Any], Any, Any] | None:
-        """Build the shared-tail payload (system prefix or branch point)."""
+        """Prepare a second reusable prefix when the main store ends later."""
         snapshots = self._boundary_cache_snapshots.get(request.request_id) or {}
         ends = (
             getattr(request, "system_prefix_end", 0) or 0,
             getattr(request, "junction_end", 0) or 0,
         )
         system_end = next((end for end in ends if end > 0 and end in snapshots), 0)
-        if system_end <= 0:
-            return None
+        if not system_end:
+            prompt_end = request.generation_prompt_start
+            if not (
+                0 < prompt_end < stored_tokens
+                and prompt_end % self.config.paged_cache_block_size
+                and prompt_end in snapshots
+            ):
+                return None
+            system_end = prompt_end
         try:
             override = self._get_boundary_store_override(
                 request.request_id,
@@ -10110,10 +10117,14 @@ class Scheduler:
                 and not getattr(request, "generation_prompt_persists", False)
                 else 0
             ),
-            shared_ends={
-                getattr(request, "system_prefix_end", 0) or 0,
-                getattr(request, "junction_end", 0) or 0,
-            },
+            shared_ends=(
+                (total_tokens,)
+                if system_tail
+                else (
+                    getattr(request, "system_prefix_end", 0),
+                    getattr(request, "junction_end", 0),
+                )
+            ),
             system_tail=system_tail,
         )
         if terminal is None:
@@ -15290,7 +15301,9 @@ class Scheduler:
                                                 f"intermediate snapshots)"
                                             )
                                     system_store = self._prepare_system_prefix_store(
-                                        request, cache_to_store
+                                        request,
+                                        cache_to_store,
+                                        len(token_sequence_to_store),
                                     )
                                 # Divergence probe (issues #1003, #2333):
                                 # record the exact token sequence submitted to
