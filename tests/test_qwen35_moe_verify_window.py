@@ -316,6 +316,27 @@ def test_top8_window_and_batched_rows_equal_one_token_decode(engaged):
     assert _same_bits(got, _serial(block, x).reshape(got.shape))
 
 
+def test_m5_pro_expert_order_preserves_routed_window_bits(monkeypatch):
+    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": "Apple M5 Pro"})
+    block = _block(
+        6,
+        bits=4,
+        hidden=2048,
+        inter=512,
+        top_k=8,
+        shared_bits=4,
+        shared_group=64,
+        router_bits=8,
+    )
+    plan = routed._build_plan(block)
+    assert plan.ordered_window_gate_up_kernel is not None
+    x = _inputs(16, 1, hidden=2048).reshape(16, 2048)
+    ids = mx.arange(128, dtype=mx.uint32).reshape(16, 8) % 19
+    scores = mx.softmax(x[:, :8], axis=-1)
+    expected = routed.routed_window(plan, x, ids, scores, batch_size=16)
+    assert _same_bits(routed.routed_window(plan, x, ids, scores, batch_size=1), expected)
+
+
 @pytest.mark.parametrize("row_exact", [True, False], ids=["row_exact", "verify"])
 def test_quantized_router_window_rows_equal_one_token_decode(row_exact, engaged):
     """Qwen3.6-35B-A3B 4-bit layout (4-bit gs64 experts and shared expert,

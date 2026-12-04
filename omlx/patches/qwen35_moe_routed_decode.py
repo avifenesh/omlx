@@ -87,7 +87,7 @@ import mlx.nn as nn
 import numpy as np
 
 from .module_cache import cached_per_module
-from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
+from .moe_verify_gather import _GROUP_SIZES, pair_order, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
@@ -359,15 +359,13 @@ _DOWN_TAIL = r"""
 
 # Verify-window variants: row ``window_row`` of an M-row window runs the
 # one-token source verbatim on its own input, routing and output (the kernel
-# pointers are rebound in an inner scope). Threadgroup y is
-# ``block * M + window_row``, so the rows of one weight block run back to
-# back and share its fetch through the cache.
+# pointers are rebound in an inner scope). The direct grid groups rows by weight block.
+# The ordered grid visits the routed pairs of each output tile in expert order.
 _GATE_UP_WINDOW_HEAD = r"""
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
     constexpr int ROWS = NSG * RPS;
-    const int window_row = int(threadgroup_position_in_grid.y) % M;
-    int b = int(threadgroup_position_in_grid.y) / M;
+    __WINDOW_BLOCK__
     float result[2 * RPS];
     const auto x_row = x + window_row * K;
     const auto rhs_row = rhs + window_row * TOPK;
@@ -376,6 +374,24 @@ _GATE_UP_WINDOW_HEAD = r"""
     const auto x = x_row;
     const auto rhs = rhs_row;
     const auto y = y_row;
+"""
+
+_WINDOW_BLOCK = """
+    const int window_row = int(threadgroup_position_in_grid.y) % M;
+    int b = int(threadgroup_position_in_grid.y) / M;
+"""
+
+_ORDERED_WINDOW_BLOCK = """
+    const int group = int(threadgroup_position_in_grid.y);
+    constexpr int shared_blocks = 1 + NS / ROWS;
+    int window_row = group % M;
+    int b = group / M;
+    if (b >= shared_blocks) {
+      const int routed = group - shared_blocks * M;
+      const uint pair = order[routed % (M * TOPK)];
+      window_row = int(pair) / TOPK;
+      b = shared_blocks + int(pair % TOPK) * (NI / ROWS) + routed / (M * TOPK);
+    }
 """
 
 _DOWN_WINDOW_HEAD = r"""
@@ -511,7 +527,9 @@ def _down_kernel(routed: _Format, shared: _Format | None):
 
 
 @cache
-def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
+def _gate_up_window_kernel(
+    routed: _Format, shared: _Format, gate: _Format, *, ordered: bool = False
+):
     """The folded gate+up/SwiGLU launch for every row of a verify window."""
     header = (
         _COMMON
@@ -519,18 +537,22 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
         + _format_header("st", shared)
         + _format_header("gt", gate)
     )
+    head = _GATE_UP_WINDOW_HEAD.replace(
+        "__WINDOW_BLOCK__", _ORDERED_WINDOW_BLOCK if ordered else _WINDOW_BLOCK
+    )
     return mx.fast.metal_kernel(
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
+            + ("_ordered" if ordered else "")
         ),
         input_names=[
             "x", "w", "scales", "biases", "rhs",
             "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
-        ],
+        ] + (["order"] if ordered else []),
         output_names=["y"],
         header=header,
-        source=_GATE_UP_WINDOW_HEAD + _GATE_UP_SHARED + _GATE_UP_ROUTED + "    }\n",
+        source=head + _GATE_UP_SHARED + _GATE_UP_ROUTED + "    }\n",
     )
 
 
@@ -638,6 +660,7 @@ class _Plan(NamedTuple):
     shared_down_operands: tuple = ()  # down_proj (fold)
     router_logits: object = None  # qwen35_moe_router.router_gemv launcher
     window_gate_up_kernel: object = None  # verify-window launches (fold)
+    ordered_window_gate_up_kernel: object = None
     window_down_kernel: object = None
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
@@ -761,6 +784,16 @@ def _build_plan(block) -> _Plan | None:
             topk_width=top_k * inter,
         )
     width, sgu_fmt, sd_fmt, g_fmt, shared_gate_up, shared_down = shared
+    ordered_window = (
+        hidden == 2048
+        and inter == width == 512
+        and top_k == 8
+        and gate_up.weight.shape[0] == 256
+        and gu_fmt.bits == 4
+        and gu_fmt.group_size == 64
+        and dtype == mx.bfloat16
+        and mx.device_info().get("device_name") == "Apple M5 Pro"
+    )
     return _Plan(
         hidden=hidden,
         dtype=dtype,
@@ -783,6 +816,11 @@ def _build_plan(block) -> _Plan | None:
         shared_gate_up_operands=shared_gate_up,
         shared_down_operands=shared_down,
         window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt),
+        ordered_window_gate_up_kernel=(
+            _gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt, ordered=True)
+            if ordered_window
+            else None
+        ),
         window_down_kernel=_down_window_kernel(d_fmt, sd_fmt),
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
@@ -886,13 +924,18 @@ def _window_down(plan: _Plan, h, indices, scores):
     )[0]
 
 
-def routed_window(plan: _Plan, x, indices, scores):
+def routed_window(plan: _Plan, x, indices, scores, *, batch_size: int):
     """``routed_decode`` for each row of ``x`` ([M, hidden], 2..M rows,
     ``indices`` / ``scores`` [M, top-k]) in the same two launches: row r
     runs the one-token arithmetic on its own routing. Needs a folded plan."""
     rows = x.shape[0]
-    h = plan.window_gate_up_kernel(
-        inputs=[x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands],
+    kernel = plan.window_gate_up_kernel
+    inputs = [x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands]
+    if batch_size == 1 and rows == 16 and plan.ordered_window_gate_up_kernel is not None:
+        kernel = plan.ordered_window_gate_up_kernel
+        inputs.append(pair_order(indices.reshape(-1)))
+    h = kernel(
+        inputs=inputs,
         template=plan.gate_up_template + [("M", rows)],
         grid=(32, plan.gate_up_grid[1] * rows, 1),
         threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
@@ -937,6 +980,7 @@ def routed_verify_window(block, x):
     gate = block.get("gate")
     if plan.router_logits is None and not _quantized_ok(gate, nn.QuantizedLinear):
         return None
+    batch_size = x.shape[0]
     x = x.reshape(rows, hidden)
     if plan.router_logits is not None:
         logits = plan.router_logits(x)
@@ -957,7 +1001,7 @@ def routed_verify_window(block, x):
         elif rows == 1:
             y = routed_decode(plan, x, inds, scores)
         else:
-            y = routed_window(plan, x, inds, scores)
+            y = routed_window(plan, x, inds, scores, batch_size=batch_size)
         if not _WINDOW_PROVEN:
             mx.eval(y)
             _WINDOW_PROVEN = True
