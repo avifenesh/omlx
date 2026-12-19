@@ -86,6 +86,7 @@ from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
+    plan_packed_growth,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -16039,6 +16040,7 @@ class Scheduler:
         """
         if take_early_kv_growth():
             self._schedule_deferred_metal_clear()
+        plan_packed_growth(self._DEFERRED_CLEAR_DELAY + 1)
         allow_early_kv_growth(self._deferred_clear_at is None)
 
     def _is_cache_corruption_error(self, error: Exception) -> bool:
