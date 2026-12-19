@@ -4076,7 +4076,7 @@ class TestInlineLRUUnlinks:
         # 2 tensors (K+V) per layer, batch=1, float32=4
         return num_layers * 2 * 1 * heads * seq_len * head_dim * 4
 
-    def _save_block(self, mgr, mx, block_hash, num_layers=2):
+    def _save_block(self, mgr, mx, block_hash, num_layers=2, parent_hash=None):
         cache_data = [
             (mx.zeros((1, 2, 16, 16)), mx.zeros((1, 2, 16, 16)))
             for _ in range(num_layers)
@@ -4087,6 +4087,7 @@ class TestInlineLRUUnlinks:
             token_count=16,
             model_name="test-model",
             layer_cache_types=["KVCache"] * num_layers,
+            parent_hash=parent_hash,
         )
 
     def test_save_waits_on_full_queue_before_inline_fallback(self, tmp_path, mx):
@@ -4186,6 +4187,51 @@ class TestInlineLRUUnlinks:
                 f"Eviction failed to keep total_size ({mgr._index.total_size}) "
                 f"near cap ({max_bytes})"
             )
+        finally:
+            mgr.close()
+
+    def test_chain_larger_than_the_limit_keeps_its_head(self, tmp_path, mx):
+        """A store stops when only the chain it extends is left to evict."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "own_chain",
+            max_size_bytes=1 << 30,
+        )
+        chain = [b"own_chain_%02d" % i for i in range(4)]
+        try:
+            assert self._save_block(mgr, mx, chain[0])
+            # Room for three and a half blocks.
+            mgr._max_size = mgr._index.total_size * 7 // 2
+            saved = [
+                self._save_block(mgr, mx, block_hash, parent_hash=parent)
+                for parent, block_hash in zip(chain, chain[1:])
+            ]
+            assert mgr.wait_for_pending_writes(5)
+
+            assert saved == [True, True, False]
+            assert [mgr.has_block(h) for h in chain] == [True, True, True, False]
+        finally:
+            mgr.close()
+
+    def test_eviction_takes_an_older_chain_from_its_tail(self, tmp_path, mx):
+        """Room for a new chain comes from the end of the oldest one."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "tail_first",
+            max_size_bytes=1 << 30,
+        )
+        old = [b"old_chain_%02d" % i for i in range(3)]
+        try:
+            for parent, block_hash in zip([None, *old], old):
+                assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
+            # Room for three and a half blocks.
+            mgr._max_size = mgr._index.total_size * 7 // 6
+            assert self._save_block(mgr, mx, b"new_chain_00")
+            assert self._save_block(
+                mgr, mx, b"new_chain_01", parent_hash=b"new_chain_00"
+            )
+            assert mgr.wait_for_pending_writes(5)
+
+            assert [mgr.has_block(h) for h in old] == [True, False, False]
+            assert mgr.has_block(b"new_chain_00") and mgr.has_block(b"new_chain_01")
         finally:
             mgr.close()
 
