@@ -5551,13 +5551,18 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
 
     t0 = time.perf_counter()
     drafter = _drafter_for(gen_batch.model)
-    logits, hidden, _, captured = _call_backbone_captured(
-        gen_batch.model,
-        boundary_tok[:, None],
-        gen_batch.prompt_cache,
-        capture_layer_ids=_drafter_capture_ids(gen_batch.model),
-    )
-    _clear_rollback(gen_batch.prompt_cache)
+    # A row of a shared verify may bring its own forward for this token.
+    step = getattr(gen_batch, "_omlx_boundary_step", None)
+    if step is None:
+        logits, hidden, _, captured = _call_backbone_captured(
+            gen_batch.model,
+            boundary_tok[:, None],
+            gen_batch.prompt_cache,
+            capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+        )
+        _clear_rollback(gen_batch.prompt_cache)
+    else:
+        logits, hidden, captured = step(gen_batch, boundary_tok)
     next_logits = _apply_processors(procs, prev_buf, logits[:, -1, :])
     next_lp_2d = _logprobs(next_logits)
     next_tok = _ensure_uint32(_resolve_sampler(gen_batch)(next_lp_2d))

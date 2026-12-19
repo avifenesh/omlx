@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import logging
 import time
 from collections import defaultdict
@@ -183,6 +184,40 @@ def _ragged_trim_rows(cache, accepted, depth):
             entry.__dict__.pop("is_speculating", None)
         for entry in plain:
             entry.__dict__.pop("_omlx_unbounded_tail", None)
+
+
+def _step_row_in_batch(batch, cache, row_index, row, token):
+    # Every row forwards the token. The other rows then drop it where a layer
+    # trims rows in place, and are merged back from their earlier state elsewhere.
+    rows = len(batch.uids)
+    others = [index for index in range(rows) if index != row_index]
+    kept = {
+        layer_index: [layer.extract(index) for index in others]
+        for layer_index, layer in enumerate(cache)
+        if not getattr(type(layer), "_omlx_ragged_trim", False)
+    }
+    bg._set_batched_mrope_deltas(batch, list(batch.uids))
+    logits, hidden, _, captured = bg._call_backbone_captured(
+        batch.model,
+        mx.broadcast_to(token[:, None], (rows, 1)),
+        cache,
+        capture_layer_ids=bg._drafter_capture_ids(batch.model),
+    )
+    bg._clear_rollback(cache)
+    bg._set_singleton_mrope_delta(row)
+    drops = [int(index != row_index) for index in range(rows)]
+    for layer_index, layer in enumerate(cache):
+        if layer_index not in kept:
+            layer.trim_rows(drops)
+            continue
+        row_caches = kept[layer_index]
+        row_caches.insert(row_index, layer.extract(row_index))
+        (cache[layer_index],) = bg._merge_row_caches([[c] for c in row_caches])
+    return (
+        logits[row_index : row_index + 1],
+        hidden[row_index : row_index + 1],
+        bg._slice_captured(captured, row_index),
+    )
 
 
 def _independent_verify(model):
@@ -477,6 +512,14 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             if host is not None
         )
     )
+    # A merged plain layer would no longer share its columns with the layers
+    # that trim rows in place, and the model builds one mask for both.
+    step_in_batch = (
+        vector_rollback
+        and whole_batch
+        and any(getattr(type(layer), "_omlx_ragged_trim", False) for layer in cache)
+        and not _ragged_mixed_with_plain_kv(cache)
+    )
     deferred = []
     committed = {depth: cache}
 
@@ -494,6 +537,10 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         # Cache capability clamps inspect the actual verify undo state.
         # commit() replaces this shared view before the request's head runs.
         row.prompt_cache = cache
+        if step_in_batch:
+            row._omlx_boundary_step = functools.partial(
+                _step_row_in_batch, batch, cache, row_index
+            )
         bg._set_singleton_mrope_delta(row)
         result = bg._run_verify_cycle_chain(
             row,
@@ -508,7 +555,8 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 (
                     lambda accepted, i=row_index, s=state: (
                         cache
-                        if whole_batch and not s.boundary_emit_pending
+                        if step_in_batch
+                        or (whole_batch and not s.boundary_emit_pending)
                         else [c.extract(i) for c in cache]
                     )
                 )
