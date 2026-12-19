@@ -71,6 +71,9 @@ _PENDING_WRITES_HARD_RAM_FRACTION = 0.30
 _PENDING_WRITES_SOFT_FLOOR = 32
 _PENDING_WRITES_CEILING = 256
 _PENDING_WRITE_PUT_TIMEOUT_SECONDS = 1.0
+# A byte budget still admits this many blocks, so the writer always has the
+# next block ready while it commits one.
+_PENDING_WRITE_BYTES_MIN_BLOCKS = 2
 # A stalled writer must not wedge a bounded store; past this it queues anyway.
 _PENDING_WRITE_SLOT_TIMEOUT_SECONDS = 30.0
 # Startup keeps unreadable tmp files newer than this; another manager may
@@ -150,6 +153,16 @@ def _compute_max_pending_writes(
         return max(1, min(_PENDING_WRITES_CEILING, soft_target, hard_cap))
     except (ValueError, OSError):
         return 64  # Safe default
+
+
+def _compute_max_pending_write_bytes() -> int:
+    """Byte budget of the pending-write pool: the target fraction of host RAM."""
+    total_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return int(total_bytes * _PENDING_WRITES_TARGET_RAM_FRACTION)
+
+
+def _serialized_bytes(entry: dict) -> int:
+    return sum(len(raw) for raw, _, _ in entry["tensors_raw"].values())
 
 
 # Module-level constant for static callers that don't have model
@@ -2053,6 +2066,8 @@ class PagedSSDCacheManager(CacheManager):
         # Set by bounded_pending_writes(): save_block waits for the writer
         # before serializing another block once this many are queued.
         self._pending_write_limit: int | None = None
+        self._pending_write_bytes = 0
+        self._pending_write_byte_limit = _compute_max_pending_write_bytes()
         # Lock ordering invariant: _hot_cache_lock -> _pending_write_hashes_lock.
         # Never acquire in reverse. Load path: _hot_cache_get (holds _hot_cache_lock,
         # releases), then _pending_write_buffer_get (holds _pending_write_hashes_lock).
@@ -2256,8 +2271,7 @@ class PagedSSDCacheManager(CacheManager):
                 and pending["block_metadata"].created_at >= blk_meta.created_at
             ):
                 return True
-            self._pending_write_buffers[block_hash] = entry
-            self._pending_write_hashes.add(block_hash)
+            self._set_pending_write(block_hash, entry)
 
         # 2. Index second — makes the block discoverable in has_block/contains.
         if not self._index.contains(block_hash):
@@ -3493,29 +3507,60 @@ class PagedSSDCacheManager(CacheManager):
                 return False
 
     @contextlib.contextmanager
-    def bounded_pending_writes(self, max_pending: int):
-        """Keep at most ``max_pending`` serialized blocks queued while active.
+    def bounded_pending_writes(
+        self, max_pending: int | None = None, max_bytes: int | None = None
+    ):
+        """Bound the serialized blocks queued for the writer while active.
 
-        A store under memory pressure must not buffer a whole request's KV
-        in host RAM ahead of the writer.
+        ``max_pending`` caps their count and ``max_bytes`` lowers the byte
+        budget. A store under memory pressure must not buffer a whole
+        request's KV in host RAM ahead of the writer.
         """
-        previous = self._pending_write_limit
-        self._pending_write_limit = max(1, int(max_pending))
+        previous = self._pending_write_limit, self._pending_write_byte_limit
+        if max_pending is not None:
+            self._pending_write_limit = max(1, int(max_pending))
+        if max_bytes is not None:
+            self._pending_write_byte_limit = min(previous[1], max(0, int(max_bytes)))
         try:
             yield
         finally:
-            self._pending_write_limit = previous
+            # The two bounds are set from different threads, so restore only
+            # the one set here.
+            if max_pending is not None:
+                self._pending_write_limit = previous[0]
+            if max_bytes is not None:
+                self._pending_write_byte_limit = previous[1]
 
     def _wait_for_pending_write_slot(self) -> None:
         limit = self._pending_write_limit
-        if limit is None:
-            return
+        byte_limit = self._pending_write_byte_limit
         deadline = time.monotonic() + _PENDING_WRITE_SLOT_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             with self._pending_write_hashes_lock:
-                if len(self._pending_write_hashes) < limit:
+                pending = len(self._pending_write_hashes)
+                if (limit is None or pending < limit) and (
+                    pending < _PENDING_WRITE_BYTES_MIN_BLOCKS
+                    or self._pending_write_bytes < byte_limit
+                ):
                     return
             time.sleep(0.002)
+
+    def _set_pending_write(self, block_hash: bytes, entry: dict) -> None:
+        # Caller holds _pending_write_hashes_lock.
+        replaced = self._pending_write_buffers.get(block_hash)
+        if replaced is not None:
+            self._pending_write_bytes -= _serialized_bytes(replaced)
+        self._pending_write_buffers[block_hash] = entry
+        self._pending_write_hashes.add(block_hash)
+        self._pending_write_bytes += _serialized_bytes(entry)
+
+    def _pop_pending_write(self, block_hash: bytes) -> dict | None:
+        # Caller holds _pending_write_hashes_lock.
+        pending = self._pending_write_buffers.pop(block_hash, None)
+        self._pending_write_hashes.discard(block_hash)
+        if pending is not None:
+            self._pending_write_bytes -= _serialized_bytes(pending)
+        return pending
 
     def wait_for_pending_writes(self, timeout: float) -> bool:
         """Wait until queued SSD writes finish. Returns False on timeout."""
@@ -3539,8 +3584,7 @@ class PagedSSDCacheManager(CacheManager):
                     self._hot_cache.pop(block_hash)
         with self._pending_write_hashes_lock:
             if self._pending_write_buffers.get(block_hash) is entry:
-                self._pending_write_buffers.pop(block_hash)
-                self._pending_write_hashes.discard(block_hash)
+                self._pop_pending_write(block_hash)
 
     def _writer_loop(self) -> None:
         """Background writer that drains the write queue.
@@ -4058,8 +4102,7 @@ class PagedSSDCacheManager(CacheManager):
 
             # Track pending write
             with self._pending_write_hashes_lock:
-                self._pending_write_hashes.add(block_hash)
-                self._pending_write_buffers[block_hash] = cache_entry
+                self._set_pending_write(block_hash, cache_entry)
 
             # Enqueue full file write for background thread. Wait on Full so
             # transient bursts (faster than the writer can drain) don't
@@ -5109,8 +5152,7 @@ class PagedSSDCacheManager(CacheManager):
             removed = self._hot_cache_remove(block_hash) is not None
 
             with self._write_commit_lock, self._pending_write_hashes_lock:
-                pending = self._pending_write_buffers.pop(block_hash, None)
-                self._pending_write_hashes.discard(block_hash)
+                pending = self._pop_pending_write(block_hash)
 
             metadata = self._index.remove(block_hash)
             if pending is not None or metadata is not None:
@@ -5142,8 +5184,7 @@ class PagedSSDCacheManager(CacheManager):
 
             # Also remove from pending write buffer
             with self._write_commit_lock, self._pending_write_hashes_lock:
-                self._pending_write_buffers.pop(block_hash, None)
-                self._pending_write_hashes.discard(block_hash)
+                self._pop_pending_write(block_hash)
 
             metadata = self._directory_index.remove(block_hash)
             if metadata is None:
@@ -5773,6 +5814,7 @@ class PagedSSDCacheManager(CacheManager):
             with self._pending_write_hashes_lock:
                 self._pending_write_buffers.clear()
                 self._pending_write_hashes.clear()
+                self._pending_write_bytes = 0
 
         logger.debug("PagedSSDCacheManager closed")
 

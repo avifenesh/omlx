@@ -2110,6 +2110,57 @@ class TestAsyncWriteAndTimeoutLoad:
             release_writer.set()
             manager.close()
 
+    def test_pending_write_byte_budget_waits_for_the_writer(self, tmp_path, mx):
+        """Saves stop serializing once the queued blocks fill the byte budget."""
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "bounded_bytes",
+            max_size_bytes=100 * 1024**2,
+        )
+        release_writer = threading.Event()
+        write_block_file = manager._write_block_file
+
+        def blocked_write(*args, **kwargs):
+            assert release_writer.wait(timeout=5)
+            return write_block_file(*args, **kwargs)
+
+        manager._write_block_file = blocked_write
+        cache_data = [(mx.zeros((1, 4, 16, 32)), mx.ones((1, 4, 16, 32)))]
+        block_bytes = 2 * 4 * 16 * 32 * 4
+        fourth_saved = threading.Event()
+        pending_bytes = []
+
+        def save(index):
+            return manager.save_block(
+                block_hash=b"bounded_bytes_%d" % index,
+                cache_data=cache_data,
+                token_count=16,
+                model_name="test-model",
+                layer_cache_types=["KVCache"],
+                layer_meta_states=[(16,)],
+            )
+
+        def save_rest():
+            for index in range(3, 6):
+                save(index)
+                pending_bytes.append(manager._pending_write_bytes)
+                fourth_saved.set()
+
+        try:
+            with manager.bounded_pending_writes(max_bytes=3 * block_bytes):
+                for index in range(3):
+                    assert save(index)
+                assert manager._pending_write_bytes == 3 * block_bytes
+                thread = threading.Thread(target=save_rest)
+                thread.start()
+                assert not fourth_saved.wait(timeout=0.2)
+                release_writer.set()
+                thread.join(timeout=5)
+            assert len(pending_bytes) == 3
+            assert max(pending_bytes) <= 3 * block_bytes
+        finally:
+            release_writer.set()
+            manager.close()
+
     def test_staged_write_stays_out_of_hot_cache_bytes(self, tmp_path, mx):
         """With the hot cache off, queued writes never count as hot bytes."""
         manager = PagedSSDCacheManager(

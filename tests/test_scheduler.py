@@ -1648,6 +1648,25 @@ class TestSchedulerAddRequest:
 
         assert paged.request_tables == {}
 
+    def test_async_store_cache_worker_bounds_pending_writes_by_memory_headroom(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.store_cache.return_value = None
+        scheduler.paged_ssd_cache_manager = MagicMock()
+        scheduler._memory_limit_bytes = 8 * 1024**3
+        scheduler._current_usage_bytes = MagicMock(return_value=5 * 1024**3)
+
+        with patch("omlx.scheduler._safe_sync_stream"):
+            scheduler._async_store_cache_worker(
+                "req-store", [1, 2], [], None, None, None, None, None
+            )
+
+        bounded = scheduler.paged_ssd_cache_manager.bounded_pending_writes
+        bounded.assert_called_once_with(max_bytes=3 * 1024**3)
+        scheduler._current_usage_bytes.assert_called_once_with(refresh_mlx_active=False)
+
     def test_async_store_cache_worker_forwards_tail_terminal_flag(
         self, mock_model, mock_tokenizer
     ):
