@@ -41,6 +41,8 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
+from .patches.vlm_batch_kv_capacity import _EARLY_GROWTH_MIN_BYTES, _early_growth
+
 logger = logging.getLogger(__name__)
 
 
@@ -542,12 +544,30 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
 
+    def _grow_early(self, count: int) -> None:
+        if self.keys is None:
+            return
+        capacity, used = _state_length(self.keys), self._phys_end
+        step = _growth_step(capacity)
+        if capacity - (used + count) >= step // 2:
+            return
+        nbytes = _state_nbytes(self.keys) + _state_nbytes(self.values)
+        if nbytes < _EARLY_GROWTH_MIN_BYTES:
+            return
+        # One bank per step: the scheduler clears the pool before the next grows.
+        self.keys = _reserve_state_capacity(self.keys, used, capacity + step, step)
+        self.values = _reserve_state_capacity(self.values, used, capacity + step, step)
+        _early_growth["allowed"] = False
+        _early_growth["grown"] = True
+
     # ---- update_and_fetch override for B>1 only ----------------------------
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         if isinstance(self.offset, int):
             # B=1: parent's method directly (zero overhead)
             return super().update_and_fetch(keys, values)
+        if _early_growth["allowed"] and keys.shape[2] < _MIN_GROWTH_STEP:
+            self._grow_early(keys.shape[2])
         if self._row_ends is not None:
             return self._update_rows(keys, values)
         # B>1: track per-request offset separately from state offset
