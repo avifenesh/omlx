@@ -545,6 +545,18 @@ def test_final_layer_prefill_output_stays_lazy(monkeypatch):
     )
     queries = random((1, 16, 64, dim), mx.bfloat16, 2)
     eager = cache.attention(queries, scale=dim**-0.5, mask="causal")
+@pytest.mark.parametrize("rows", [1, 9])
+def test_short_cache_attention_stays_lazy(monkeypatch, rows):
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 100, dim), mx.bfloat16),
+        random((1, 2, 100, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, 32, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    expected = dense(cache, queries, mask)
+    cache.attention(queries, scale=dim**-0.5, mask=mask)
     evaluations = []
     original = mx.eval
 
@@ -557,6 +569,10 @@ def test_final_layer_prefill_output_stays_lazy(monkeypatch):
     lazy = cache.attention(queries, scale=dim**-0.5, mask="causal")
     assert evaluations == []
     assert mx.array_equal(lazy, eager).item()
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert evaluations == []
+    monkeypatch.undo()
+    close(output, expected, atol=8e-3, rtol=8e-3)
 
 
 @pytest.mark.parametrize(
