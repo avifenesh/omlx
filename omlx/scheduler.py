@@ -3367,6 +3367,18 @@ class Scheduler:
                             arrays.append(val)
         return arrays
 
+    @contextmanager
+    def _bounded_store_writes(self):
+        """Keep a store's queued SSD writes within the memory limit's headroom."""
+        if self._memory_limit_bytes <= 0:
+            yield
+            return
+        headroom = self._memory_limit_bytes - self._current_usage_bytes(
+            refresh_mlx_active=False
+        )
+        with self.paged_ssd_cache_manager.bounded_pending_writes(max_bytes=headroom):
+            yield
+
     def _async_store_cache_worker(
         self,
         request_id: str,
@@ -3423,7 +3435,7 @@ class Scheduler:
             # against inference-thread mx.clear_cache / mx.synchronize calls
             # prevents a SIGABRT when those reclaim the underlying Metal
             # buffer pool mid-read (#1106).
-            with _mx_buffer_access_lock:
+            with _mx_buffer_access_lock, self._bounded_store_writes():
                 with self._phase_timer("store_cache_worker_sync"):
                     _safe_sync_stream(self._stream)
                 store_tail_terminal = getattr(
