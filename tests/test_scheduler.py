@@ -1466,6 +1466,47 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
 
+    def test_cache_freshness_wait_lasts_while_the_store_progresses(
+        self, mock_model, mock_tokenizer
+    ):
+        """The wait ends 4 s after the store's last new block, not after 4 s."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.paged_cache_manager = PagedCacheManager(
+            block_size=2048, max_blocks=10, model_name="test-model", initial_blocks=10
+        )
+        table = scheduler.paged_cache_manager.create_block_table("req-prev")
+
+        future = MagicMock()
+        future.done.return_value = False
+        future.running.return_value = False
+        scheduler._inflight_store_futures["req-prev"] = future
+        scheduler._inflight_store_info["req-prev"] = (
+            scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
+        )
+        request = Request(
+            request_id="req-next",
+            prompt=list(range(9001)),
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+        scheduler.add_request(request)
+
+        def deferred_at(now):
+            with patch("omlx.scheduler.time.monotonic", return_value=now):
+                return scheduler._should_defer_for_cache_freshness(request)
+
+        assert deferred_at(100.0) is True
+        # Queued behind another store: not started is not stalled.
+        assert deferred_at(110.0) is True
+        future.running.return_value = True
+        for now, stored in ((113.0, 2048), (116.0, 4096), (119.0, 6144)):
+            table.num_tokens = stored
+            assert deferred_at(now) is True
+        assert deferred_at(122.9) is True
+        scheduler.block_aware_cache.fetch_cache.assert_not_called()
+        assert deferred_at(123.0) is False
+        assert request.request_id not in scheduler._cache_freshness_waits
+
     @pytest.mark.parametrize(
         "waiter_keys",
         [{}, {"vlm_image_hash": "image-b", "vlm_cache_key_start": 4096}],

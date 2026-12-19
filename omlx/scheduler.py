@@ -741,6 +741,7 @@ class _CacheFreshnessWait:
     common_prefix: int
     prompt_len: int
     deadline_s: float
+    progress_tokens: int = 0
 
 
 @dataclass
@@ -11403,7 +11404,7 @@ class Scheduler:
 
     # Wait only for reusable blocks. The store/overlap ratio is a heuristic
     # limiting waits on large stores that share a small prefix; the timeout
-    # below still bounds slow storage independently of token counts.
+    # below releases a waiter once the store stops making progress.
     _CACHE_FRESHNESS_WAIT_MAX_STORE_TO_OVERLAP = 16
     _CACHE_FRESHNESS_WAIT_MIN_COMMON_TOKENS = 8192
     _CACHE_FRESHNESS_WAIT_MIN_PROMPT_RATIO = 0.30
@@ -11712,15 +11713,25 @@ class Scheduler:
                             exc,
                         )
                 return False
+            table = self.paged_cache_manager.get_block_table(wait.store_request_id)
+            progress = table.num_tokens if table is not None else 0
+            # A store queued behind another one has not started, so only a
+            # running store can stall.
+            if not wait.future.running() or progress != wait.progress_tokens:
+                wait.progress_tokens = progress
+                wait.deadline_s = now + self._CACHE_FRESHNESS_WAIT_TIMEOUT_S
+                return True
             if now >= wait.deadline_s:
                 self._cache_freshness_waits.pop(request.request_id, None)
                 logger.debug(
                     "Timed out cache freshness deferral for store_cache %s before "
-                    "prefix lookup for %s (common_prefix=%d/%d)",
+                    "prefix lookup for %s (common_prefix=%d/%d, no store progress "
+                    "past %d tokens)",
                     wait.store_request_id,
                     request.request_id,
                     wait.common_prefix,
                     wait.prompt_len,
+                    wait.progress_tokens,
                 )
                 return False
             return True
@@ -11741,9 +11752,8 @@ class Scheduler:
         )
 
         logger.debug(
-            "Deferring admission up to %.1fs for in-flight store_cache %s before "
+            "Deferring admission while in-flight store_cache %s progresses before "
             "prefix lookup for %s (common_prefix=%d/%d running=%d prefilling=%d)",
-            timeout,
             store_request_id,
             request.request_id,
             common_prefix,
