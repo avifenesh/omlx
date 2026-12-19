@@ -1199,31 +1199,36 @@ def _patched_merge_caches(caches):
         for c in caches:
             if isinstance(c, list):
                 c[i] = None
-        _eval_cache_layer(layer, wider=True)
+        _eval_cache_layer(layer)
+        _clear_replaced_bank(layer)
         merged.append(layer)
     return merged
 
 
-def _eval_cache_layer(layer: Any, wider: bool = False) -> None:
+def _eval_cache_layer(layer: Any) -> None:
     """Materialize a merged or joined layer and flush the pool of its donors."""
     live_arrays = getattr(layer, "live_arrays", None)
     try:
         state = live_arrays() if live_arrays else layer.state
     except (AttributeError, NotImplementedError):
         state = None
-    flush_bytes = _RESTORE_POOL_FLUSH_BYTES
     if state is not None:
         mx.eval(state)
-        if wider:
-            size = sum(
-                a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array)
-            )
-            if size >= _EARLY_GROWTH_MIN_BYTES:
-                # No later layer can reuse the donors of a bank with more rows,
-                # and Metal returns them to the pool after the eval has returned.
-                mx.synchronize()
-                flush_bytes = size
-    BlockAwarePrefixCache._flush_restore_pool_if_over(flush_bytes)
+    BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+
+
+def _clear_replaced_bank(layer: Any) -> None:
+    """Clear the pool once a large layer's rows changed: no later layer fits its old buffers."""
+    try:
+        state = layer.state
+    except (AttributeError, NotImplementedError):
+        return
+    size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
+    if size < _EARLY_GROWTH_MIN_BYTES:
+        return
+    # Metal returns the old buffers to the pool after the eval has returned.
+    mx.synchronize()
+    BlockAwarePrefixCache._flush_restore_pool_if_over(size)
 
 
 def _clear_replaced_bank(layer: Any) -> None:
@@ -1259,7 +1264,8 @@ def _patched_extend_cache(cache_a, cache_b):
         if isinstance(cache_a, list) and layer is not ca:
             cache_a[i] = None
         del ca, cb
-        _eval_cache_layer(layer, wider=True)
+        _eval_cache_layer(layer)
+        _clear_replaced_bank(layer)
         extended.append(layer)
     return extended
 
