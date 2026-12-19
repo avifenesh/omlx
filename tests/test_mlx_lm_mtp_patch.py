@@ -4620,6 +4620,7 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
     monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
     prompts, limits = [[1, 2, 3, 4], list(range(10, 22)), [30, 31]], [40, 30, 12]
     calls = []
+    boundary_rows, global_layer_kept = [], []
     # mlx-lm: the default generation stream stays on the device it was imported on.
     stream = mx.new_thread_local_stream(mx.cpu)
     previous_device = mx.default_device()
@@ -4651,6 +4652,7 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
         forward = type(language_model).__call__
         rollback = type(language_model).rollback_speculative_cache
         advance = fused_batch.advance
+        materialize = bg._materialize_mtp_boundary_emit
 
         def counted_forward(self, inputs=None, cache=None, *args, **kwargs):
             if kwargs.get("n_confirmed"):
@@ -4668,13 +4670,22 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
                     start = batch._num_tokens[index]
                     stop = start + state.drafts.shape[0]
                     state.drafts = mx.array(scripted[uid][start:stop], dtype=mx.uint32)
-            return advance(batch, batch_state)
+            global_layer, seen = batch.prompt_cache[1], len(boundary_rows)
+            result = advance(batch, batch_state)
+            if 3 in boundary_rows[seen:]:
+                global_layer_kept.append(batch.prompt_cache[1] is global_layer)
+            return result
+
+        def counted_materialize(row, state):
+            boundary_rows.append(_cache_rows(row.prompt_cache))
+            return materialize(row, state)
 
         monkeypatch.setattr(type(language_model), "__call__", counted_forward)
         monkeypatch.setattr(
             type(language_model), "rollback_speculative_cache", counted_rollback
         )
         monkeypatch.setattr(fused_batch, "advance", scripted_advance)
+        monkeypatch.setattr(bg, "_materialize_mtp_boundary_emit", counted_materialize)
         output, _ = generate(
             model, prompts, limits, late_join=True, join_step=3, stream=stream
         )
@@ -4692,6 +4703,10 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
     assert any(
         isinstance(accepted, int) for kind, accepted in calls if kind == "commit"
     )
+    # A batch with a plain global layer merges it again after a boundary
+    # token, so it steps that row on a cache of its own.
+    assert (3 in boundary_rows) == (kv == "affine8")
+    assert all(global_layer_kept)
 
 
 def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
