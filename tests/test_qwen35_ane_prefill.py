@@ -3574,8 +3574,10 @@ def test_prepare_attn_q_gate_splits_interleaved_query_and_gate():
             )
 
     attn = _FakeAttn()
-    attn.q_proj.scales = attn.q_proj.scales.astype(mx.bfloat16)
-    attn.q_proj.biases = attn.q_proj.biases.astype(mx.bfloat16)
+    # Dyadic weights and integer inputs keep both reductions exact before BF16 rounding.
+    groups = mx.arange(attn.q_proj.scales.size).reshape(attn.q_proj.scales.shape)
+    attn.q_proj.scales = ((1 + groups % 3) / 256).astype(mx.bfloat16)
+    attn.q_proj.biases = (-(8 + groups % 17) / 256).astype(mx.bfloat16)
     mx.eval(attn.parameters())
     assert ane_patch._eligible_attn_q_gate(attn) is True
 
@@ -3591,7 +3593,7 @@ def test_prepare_attn_q_gate_splits_interleaved_query_and_gate():
     assert state.q_weight.shape[0] == 256
 
     # Verify extracted q_only + dense gate exactly reconstruct full q_proj.
-    x = mx.random.normal((1, 4, 256)).astype(attn.q_proj.scales.dtype)
+    x = mx.random.randint(-8, 9, shape=(1, 4, 256)).astype(attn.q_proj.scales.dtype)
     full = attn.q_proj(x).reshape(1, 4, 4, 2, 64)
     q_ref = full[:, :, :, 0, :].reshape(1, 4, 256)
     g_ref = full[:, :, :, 1, :].reshape(1, 4, 256)
@@ -3610,7 +3612,7 @@ def test_prepare_attn_q_gate_splits_interleaved_query_and_gate():
     ).astype(x.dtype)
     mx.eval(q_ref, g_ref, q_got, g_got)
     assert mx.max(mx.abs(q_ref - q_got)).item() == 0.0
-    assert mx.max(mx.abs(g_ref.astype(mx.float32) - g_got.astype(mx.float32))).item() < 1e-2
+    assert mx.array_equal(g_ref, g_got).item()
 
 
 @pytest.mark.skipif(
