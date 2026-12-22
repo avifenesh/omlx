@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import threading
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -381,10 +382,21 @@ class GlimmerTetherModel(nn.Module):
         emb = mx.concatenate([freqs, freqs], axis=-1)
         return mx.cos(emb).astype(dtype)[:, None], mx.sin(emb).astype(dtype)[:, None]
 
+    def materialize(self) -> None:
+        """Evaluate every array the model holds, buffers included.
+
+        The engine loads drafters on one thread and drafts on another, each with
+        its own thread-local stream. A lazy array keeps the stream it was built
+        on, and evaluating it on a thread without that stream fails.
+        """
+        mx.eval(self.parameters(), self._inv_freq)
+
     def _fn(self, name: str, build):
-        fn = self._compiled.get(name)
+        # Compiled traces are per thread: each thread drafts on its own stream.
+        key = (name, threading.get_ident())
+        fn = self._compiled.get(key)
         if fn is None:
-            fn = self._compiled[name] = mx.compile(build())
+            fn = self._compiled[key] = mx.compile(build())
         return fn
 
     def _encode(self, bonus_emb, anchor_hidden, k_blk):
@@ -1030,6 +1042,8 @@ def load_glimmer_tether_drafter(path: str, target_model: Any, *, tokenizer: Any 
     if quant_enabled:
         n = quantize_drafter(model, bits=quant_bits, group_size=quant_group_size)
         logger.info("Glimmer Tether quantized: %d linear layers at %d bits", n, quant_bits)
+    # Nothing lazy may outlive the loading thread's stream.
+    model.materialize()
     cfg = model.config
     max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
     limit = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
