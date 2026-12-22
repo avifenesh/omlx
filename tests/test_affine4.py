@@ -548,6 +548,8 @@ def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
     queries = random((1, heads * 16, rows, dim), mx.bfloat16, 2)
     mask = "causal" if rows > 1 else None
     expected = dense(cache, queries, mask)
+    # The simdgroup kernel reads the packed state and has no workspace to free.
+    monkeypatch.setattr(affine4, "_simd_attention", lambda *args, **kwargs: None)
     cache.attention(queries, scale=dim**-0.5, mask=mask)
     evaluations = []
     original = mx.eval
