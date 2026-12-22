@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time as _time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
@@ -632,6 +632,48 @@ class OQImatrixData:
     metadata: dict[str, Any]
     path: str
     reused: bool = False
+    _aliases: dict[str, str] | None = field(default=None, repr=False, compare=False)
+
+    def resolve(self, base: str) -> OQImatrixEntry | None:
+        """The entry for module ``base``, also across text/VLM name layouts.
+
+        Calibration runs the multimodal model class, so a VLM checkpoint's
+        entries are named ``language_model.model.layers.N...``. A text-only
+        output is sanitized by the text model class and names the same
+        modules ``model.layers.N...``. Both map to one canonical name; an
+        alias that two entries share is ambiguous and never used.
+        """
+        entry = self.entries.get(base)
+        if entry is not None:
+            return entry
+        if self._aliases is None:
+            aliases: dict[str, str] = {}
+            ambiguous: set[str] = set()
+            for name in self.entries:
+                canonical = _imatrix_canonical_name(name)
+                if canonical in aliases and aliases[canonical] != name:
+                    ambiguous.add(canonical)
+                aliases.setdefault(canonical, name)
+            for canonical in ambiguous:
+                del aliases[canonical]
+            self._aliases = aliases
+        name = self._aliases.get(_imatrix_canonical_name(base))
+        return self.entries.get(name) if name is not None else None
+
+
+_IMATRIX_LANGUAGE_PREFIXES = (
+    ("language_model.model.", "model."),
+    ("model.language_model.", "model."),
+    ("language_model.", ""),
+)
+
+
+def _imatrix_canonical_name(name: str) -> str:
+    """Module name with the VLM language-model prefix folded away."""
+    for prefix, replacement in _IMATRIX_LANGUAGE_PREFIXES:
+        if name.startswith(prefix):
+            return replacement + name[len(prefix) :]
+    return name
 
 
 def _glm_indexer_q8_override(path: str, config: dict) -> dict | None:
@@ -6794,7 +6836,7 @@ def _lookup_imatrix_importance(
         return None
 
     base = tensor_name[: -len(".weight")]
-    entry = imatrix.entries.get(base)
+    entry = imatrix.resolve(base)
     if entry is None and config is not None:
         text_config = config.get("text_config")
         text_model_type = (
@@ -6810,7 +6852,7 @@ def _lookup_imatrix_importance(
             # collect a separate entry. Reuse the mathematically identical wk
             # input-channel statistics instead of weakening strict coverage.
             wk_base = base[: -len("weights_proj")] + "wk"
-            entry = imatrix.entries.get(wk_base)
+            entry = imatrix.resolve(wk_base)
     if entry is None:
         if report is not None:
             report["missing"].append(base)
@@ -8184,6 +8226,19 @@ def quantize_oq_streaming(
         # zeroed by _normalize_mtp_in_config — a config/weights mismatch
         # that breaks VLM load with "Received N parameters not in model".
         named_shapes = {k: v for k, v in named_shapes.items() if not _is_mtp_tensor(k)}
+    if (
+        imatrix_data is not None
+        and imatrix_data.entries
+        and named_shapes
+        and not any(imatrix_data.resolve(path) is not None for path in named_shapes)
+    ):
+        # A naming mismatch between calibration and the output layout would
+        # otherwise quantize every tensor without its imatrix, silently.
+        raise RuntimeError(
+            f"oQe imatrix {imatrix_data.path} names none of this output's "
+            f"tensors (e.g. {next(iter(named_shapes))!r} vs "
+            f"{next(iter(imatrix_data.entries))!r})"
+        )
     # Pre-quantized source tensors whose pre-boost target bits already cover
     # the source precision are passed through in their packed form. Price
     # them at their true cost and keep them out of the boost competition.

@@ -1560,6 +1560,75 @@ class TestStreamingHelpers:
 
         assert report["missing"] == [f"{base}.weights_proj"]
 
+    def test_text_only_names_find_vlm_calibration_imatrix(self):
+        # Calibration runs the VLM class (language_model.model.layers.N...),
+        # a text-only output names the same modules model.layers.N.... Every
+        # lookup missed, so text-only oQe quantized without its imatrix.
+        from omlx.oq import OQImatrixData, _lookup_imatrix_importance
+
+        values = np.arange(64, dtype=np.float32) + 1
+        imatrix = OQImatrixData(
+            entries={
+                "language_model.model.layers.3.mlp.down_proj": OQImatrixEntry(
+                    in_sum2=values * 4,
+                    counts=np.array([4], dtype=np.int64),
+                ),
+                "model.language_model.layers.4.mlp.up_proj": OQImatrixEntry(
+                    in_sum2=values * 2,
+                    counts=np.array([2], dtype=np.int64),
+                ),
+            },
+            metadata={},
+            path="unused.npz",
+        )
+        report = {"missing": [], "mismatched": [], "applied": []}
+
+        for name, expected in (
+            ("model.layers.3.mlp.down_proj", values),
+            ("language_model.model.layers.3.mlp.down_proj", values),
+            ("model.layers.4.mlp.up_proj", values),
+        ):
+            importance = _lookup_imatrix_importance(
+                imatrix,
+                f"{name}.weight",
+                (32, 64),
+                config={"model_type": "muse_glimmer"},
+                strict=True,
+                report=report,
+            )
+            np.testing.assert_array_equal(np.asarray(importance), expected)
+
+        assert report["missing"] == []
+        assert len(report["applied"]) == 3
+
+    def test_ambiguous_imatrix_alias_is_not_used(self):
+        from omlx.oq import OQImatrixData, _lookup_imatrix_importance
+
+        entry = OQImatrixEntry(
+            in_sum2=np.ones(64, dtype=np.float32), counts=np.ones(1, dtype=np.int64)
+        )
+        imatrix = OQImatrixData(
+            entries={
+                "language_model.model.layers.0.mlp.down_proj": entry,
+                "model.language_model.layers.0.mlp.down_proj": entry,
+            },
+            metadata={},
+            path="unused.npz",
+        )
+        report = {"missing": [], "mismatched": [], "applied": []}
+
+        importance = _lookup_imatrix_importance(
+            imatrix,
+            "model.layers.0.mlp.down_proj.weight",
+            (32, 64),
+            config=None,
+            strict=False,
+            report=report,
+        )
+
+        assert importance is None
+        assert report["missing"] == ["model.layers.0.mlp.down_proj"]
+
     def test_vision_tensors_stay_outside_budget_plan(self):
         from omlx.oq import _budgeted_shapes
 
