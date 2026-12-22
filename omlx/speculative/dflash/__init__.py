@@ -286,6 +286,21 @@ def load_dflash_drafter(
     embeddings and lm_head the drafter borrows. ``window_size`` overrides the
     checkpoint's context window.
     """
+    tether_config = Path(path).expanduser() / "config.json"
+    if tether_config.is_file():
+        from .glimmer_tether import is_glimmer_tether_config, load_glimmer_tether_drafter
+
+        if is_glimmer_tether_config(json.loads(tether_config.read_text())):
+            return load_glimmer_tether_drafter(  # type: ignore[return-value]
+                str(Path(path).expanduser()),
+                target_model,
+                block_size=block_size,
+                verify_mode=verify_mode,
+                window_size=window_size,
+                quant_enabled=quant_enabled,
+                quant_bits=quant_bits,
+                quant_group_size=quant_group_size,
+            )
     adaptive = resolve_verify_mode(verify_mode)
     inkling2_target = False
     local = None
