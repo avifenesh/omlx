@@ -576,6 +576,96 @@ def read_target_kv_for_anchor(cache: Any, row: int, window: int, sink: int, anch
     return keys, values, keep.reshape(1, 1, 1, -1)
 
 
+# One threadgroup scores the C candidate rows of a quantized lm_head against the
+# feedback delta, adds their base logits and picks the best: simdgroup s takes
+# candidates s, s + SG, ...; each lane dequantizes a strided share of the row.
+_PICK_SOURCE = """
+    constexpr int VPW = 32 / BITS;
+    constexpr uint MASK = (1u << BITS) - 1u;
+    constexpr int WORDS = H / VPW;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float tg_scores[C];
+    for (int c = int(sg); c < C; c += SG) {
+        uint row = ids[c];
+        const device uint32_t* w = wq + ulong(row) * WORDS;
+        const device T* sc = scales + ulong(row) * (H / GS);
+        const device T* bi = biases + ulong(row) * (H / GS);
+        float acc = 0.0f;
+        for (int word = int(lane); word < WORDS; word += 32) {
+            uint32_t packed = w[word];
+            int col0 = word * VPW;
+            float s = float(sc[col0 / GS]);
+            float b = float(bi[col0 / GS]);
+            for (int v = 0; v < VPW; ++v) {
+                float q = float((packed >> (v * BITS)) & MASK);
+                acc += (s * q + b) * float(delta[col0 + v]);
+            }
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) tg_scores[c] = acc + base[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float best = -INFINITY;
+        int best_i = 0;
+        for (int c = int(lane); c < C; c += 32) {
+            float v = tg_scores[c];
+            if (v > best) { best = v; best_i = c; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_down(best, off);
+            int oi = simd_shuffle_down(best_i, off);
+            if (ov > best || (ov == best && oi < best_i)) { best = ov; best_i = oi; }
+        }
+        if (lane == 0) token[0] = ids[best_i];
+        for (int c = int(lane); c < C; c += 32) scores[c] = tg_scores[c];
+    }
+"""
+_PICK_KERNEL = None
+_PICK_SG = 16
+
+
+def fused_pick(qhead: nn.QuantizedLinear, delta: mx.array, ids: mx.array, base: mx.array) -> tuple[mx.array, mx.array]:
+    """Score one row's candidates (`delta: [H]`, `ids: [C]`, `base: [C]`) and return `(token [1], scores [C])`."""
+    global _PICK_KERNEL
+    if _PICK_KERNEL is None:
+        _PICK_KERNEL = mx.fast.metal_kernel(
+            name="omlx_tether_pick",
+            input_names=["delta", "ids", "base", "wq", "scales", "biases"],
+            output_names=["token", "scores"],
+            source=_PICK_SOURCE,
+        )
+    n_cand = int(ids.shape[0])
+    token, scores = _PICK_KERNEL(
+        inputs=[delta, ids, base, qhead.weight, qhead.scales, qhead.biases],
+        template=[
+            ("T", qhead.scales.dtype),
+            ("H", int(delta.shape[0])),
+            ("C", n_cand),
+            ("SG", _PICK_SG),
+            ("BITS", int(qhead.bits)),
+            ("GS", int(qhead.group_size)),
+        ],
+        grid=(32 * _PICK_SG, 1, 1),
+        threadgroup=(32 * _PICK_SG, 1, 1),
+        output_shapes=[(1,), (n_cand,)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
+    return token, scores
+
+
+def _fused_pick_eligible(qhead, delta: mx.array) -> bool:
+    return (
+        qhead is not None
+        and mx.default_device() == mx.gpu
+        and delta.shape[0] == 1
+        and int(qhead.bits) in (2, 4, 8)
+        and int(delta.shape[-1]) % int(qhead.group_size) == 0
+        and int(qhead.group_size) % (32 // int(qhead.bits)) == 0
+    )
+
+
 def _affine_head(lm_head: Any):
     for cand in (lm_head, getattr(lm_head, "_orig_linear", None)):
         if isinstance(cand, nn.QuantizedLinear) and getattr(cand, "mode", "affine") == "affine" and "bias" not in cand:
@@ -636,8 +726,12 @@ def tether_draft(
         prev_emb = bonus_emb
         for s in range(k_blk):
             delta, state = step(u_feat[:, s], prev_emb, state)
-            scores = top_vals[:, s] + delta_scores(delta, top_ids[:, s])
-            nxt = mx.take_along_axis(top_ids[:, s], mx.argmax(scores, axis=-1, keepdims=True), axis=-1)[:, 0]
+            if _fused_pick_eligible(qhead, delta):
+                nxt, scores = fused_pick(qhead, delta[0], top_ids[0, s], top_vals[0, s])
+                scores = scores[None]
+            else:
+                scores = top_vals[:, s] + delta_scores(delta, top_ids[:, s])
+                nxt = mx.take_along_axis(top_ids[:, s], mx.argmax(scores, axis=-1, keepdims=True), axis=-1)[:, 0]
             chosen.append(nxt)
             scores_out.append(scores)
             ids_out.append(top_ids[:, s])
