@@ -292,6 +292,7 @@ def load_dflash_drafter(
             return load_glimmer_tether_drafter(  # type: ignore[return-value]
                 str(Path(path).expanduser()),
                 target_model,
+                tokenizer=tokenizer,
                 block_size=block_size,
                 verify_mode=verify_mode,
                 window_size=window_size,
