@@ -31,6 +31,7 @@ import mlx.nn as nn
 
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches.mlx_lm_mtp import batch_generator as bg
+from .depth import DepthStats, DraftDepthController
 
 logger = logging.getLogger(__name__)
 
@@ -702,6 +703,7 @@ class GlimmerTetherDrafter:
         self._uid_requests: dict[Any, str] = {}
         self._state_batch: dict[Any, Any] = {}
         self._predraft: tuple | None = None
+        self._depth_stats: DepthStats | None = None
         lm_head = target_language_model.lm_head
         self._vocab = int(lm_head.weight.shape[0]) if hasattr(lm_head, "weight") else int(cfg.vocab_size)
 
@@ -710,7 +712,20 @@ class GlimmerTetherDrafter:
         return self.kv_window
 
     def depth_controller_factory(self, gen_batch: Any):
-        return None
+        """Per-request verify depth for greedy rows, from shared costs and acceptance.
+
+        The Tether's slots are causal (causal block attention, causal convolutions,
+        sequential feedback), so a shallower depth also drafts fewer slots.
+        """
+        if not (self.adaptive and bg._is_greedy(gen_batch)):
+            return None
+        if self._depth_stats is None:
+            self._depth_stats = DepthStats(self.depth)
+        stats = self._depth_stats
+        margin = bg._effective_loop_tax(gen_batch.model)
+        offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+        context = int(offsets[0]) if offsets else 0
+        return lambda depth: DraftDepthController(stats, depth, context=context, exit_margin=margin)
 
     def _proposal_count(self, state: Any) -> int:
         count = min(self.depth, int(getattr(state, "depth", 0) or self.depth))
