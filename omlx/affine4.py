@@ -1041,6 +1041,518 @@ def _mpp_reduce_kernel(dim: int):
     )
 
 
+# Simdgroup-matrix attention over the packed affine8 state, for GPUs whose Metal
+# compiler cannot build the TensorOps kernels (the macOS paravirtual GPU fails
+# them with "unsupported deferred-static-alloca-size"). Every Apple GPU since
+# M1 runs 8x8 simdgroup matrices. One simdgroup holds 16 query rows of a KV
+# head and walks its share of the tokens 8 * TokFrags at a time: S^T = K Q^T,
+# online softmax, O^T += V^T P^T. Each lane loads its matrix elements straight
+# from the int8 codes, so K and V are read once with 16-byte loads and no
+# threadgroup staging. The head dimension is permuted inside the dot product:
+# K fragment f, column c is dimension 64 (f / 8) + 16 (c / 2) + 2 (f % 8) + c % 2
+# (Q sits in threadgroup memory in that order), and O^T fragment g, row r is
+# dimension 16 r + g. The split-K partials go through the TensorOps reduce pass.
+_SIMD_ATTENTION_SOURCE = r"""
+    constexpr int D = 128;
+    constexpr int TotalRows = Repeats * QueryLength;
+    constexpr int BT = 8 * TokFrags;
+    constexpr float Masked = -3.0e38f;
+    constexpr float Live = -1.0e38f;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint3 group = threadgroup_position_in_grid;
+    // Apple's 8x8 simdgroup matrix layout: a lane owns (fm, fn) and (fm, fn + 1).
+    const int fm = int(((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+    const int fn = int(((lane >> 3) & 1u) * 4u + (lane & 1u) * 2u);
+    const int batch = int(group.y);
+    const int kv_head = int(group.x) / Chunks;
+    const int row_base = (int(group.x) % Chunks) * 16;
+    const int block = int(group.z);
+    const int tokens = int(params[0]);
+    const int blocks = int(params[1]);
+    // Scores run in log2 units; the partial maxima go back to natural units.
+    const float qgain = as_type<float>(params[2]) * 1.4426950408889634f;
+    const bool causal = bool(params[3]);
+    const int valid_start = int(valid_starts[batch]);
+    const int valid_end = int(valid_ends[batch]);
+
+    threadgroup float qp[16 * 8 * 16];
+    for (int i = int(sg * 32u + lane); i < 2048; i += 32 * SimdGroups) {
+        int f = i >> 7;
+        int k = (i >> 4) & 7;
+        int n = i & 15;
+        int row = row_base + n;
+        float value = 0.0f;
+        if (row < TotalRows) {
+            int dim = 64 * (f >> 3) + 16 * (k >> 1) + 2 * (f & 7) + (k & 1);
+            value = float(queries[
+                batch * long(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * long(queries_strides[1]) +
+                (row % QueryLength) * long(queries_strides[2]) +
+                dim * long(queries_strides[3])]) * qgain;
+        }
+        qp[i] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int row_end[2][2];
+    bool live[2][2];
+    long mask_row[2][2];
+    int unmasked_end = valid_end;
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 2; ++e) {
+            int row = row_base + 8 * j + fn + e;
+            int position = row % QueryLength;
+            live[j][e] = row < TotalRows;
+            row_end[j][e] = causal ? valid_end - QueryLength + position + 1 : valid_end;
+            mask_row[j][e] = batch * long(mask_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * long(mask_strides[1]) +
+                position * long(mask_strides[2]);
+            if (live[j][e])
+                unmasked_end = min(unmasked_end, row_end[j][e]);
+        }
+    }
+    // Tiles inside [valid_start, unmasked_end) skip the per-element tests.
+    unmasked_end = HasMask ? 0 : simd_min(unmasked_end);
+
+    const device uint* kbase = keys + batch * long(keys_strides[0]) +
+        kv_head * long(keys_strides[1]);
+    const device uint* vbase = values + batch * long(values_strides[0]) +
+        kv_head * long(values_strides[1]);
+    const long kstride = long(keys_strides[2]);
+    const long vstride = long(values_strides[2]);
+    auto kscale = key_scales + batch * long(key_scales_strides[0]) +
+        kv_head * long(key_scales_strides[1]);
+    auto vscale = value_scales + batch * long(value_scales_strides[0]) +
+        kv_head * long(value_scales_strides[1]);
+    const long kss = long(key_scales_strides[2]);
+    const long vss = long(value_scales_strides[2]);
+    const long mask_stride = long(mask_strides[3]);
+
+    simdgroup_float8x8 o[16][2];
+    #pragma clang loop unroll(full)
+    for (short g = 0; g < 16; ++g) {
+        o[g][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o[g][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m[2][2] = {{Masked, Masked}, {Masked, Masked}};
+    float l[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+    const int ntiles = (tokens + BT - 1) / BT;
+    const int tiles_per_block = (ntiles + blocks - 1) / blocks;
+    const int tile_begin = block * tiles_per_block;
+    const int tile_end = min(ntiles, tile_begin + tiles_per_block);
+    for (int tile = tile_begin + int(sg); tile < tile_end; tile += SimdGroups) {
+        const int t0 = tile * BT;
+        if (t0 + BT <= valid_start || t0 >= valid_end)
+            continue;
+        const bool full = t0 >= valid_start && t0 + BT <= unmasked_end;
+
+        uint4 kw[TokFrags][2];
+        float ks[TokFrags];
+        float vs[TokFrags];
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int t = min(t0 + 8 * tf + fm, tokens - 1);
+            const device uint4* kr = (const device uint4*)(kbase + long(t) * kstride);
+            kw[tf][0] = kr[fn >> 1];
+            kw[tf][1] = kr[(fn >> 1) + 4];
+            ks[tf] = float(kscale[long(t) * kss]);
+            vs[tf] = float(vscale[long(t) * vss]);
+        }
+
+        simdgroup_float8x8 s[TokFrags][2];
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            s[tf][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            s[tf][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        #pragma clang loop unroll(full)
+        for (short f = 0; f < 16; ++f) {
+            simdgroup_float8x8 qb0, qb1;
+            simdgroup_load(qb0, qp + f * 128, 16);
+            simdgroup_load(qb1, qp + f * 128 + 8, 16);
+            #pragma clang loop unroll(full)
+            for (short tf = 0; tf < TokFrags; ++tf) {
+                char4 c = as_type<char4>(kw[tf][f >> 3][(f & 7) >> 1]);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(c[(f & 1) * 2]);
+                a.thread_elements()[1] = float(c[(f & 1) * 2 + 1]);
+                simdgroup_multiply_accumulate(s[tf][0], a, qb0, s[tf][0]);
+                simdgroup_multiply_accumulate(s[tf][1], a, qb1, s[tf][1]);
+            }
+        }
+
+        float tile_m[2][2] = {{Masked, Masked}, {Masked, Masked}};
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int t = t0 + 8 * tf + fm;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (short e = 0; e < 2; ++e) {
+                    float x = s[tf][j].thread_elements()[e] * ks[tf];
+                    if (!full) {
+                        bool on = live[j][e] && t >= valid_start &&
+                            t < row_end[j][e] && t < tokens;
+                        if (HasMask)
+                            on = on && mask[mask_row[j][e] +
+                                long(min(t, tokens - 1)) * mask_stride];
+                        x = on ? x : Masked;
+                    }
+                    s[tf][j].thread_elements()[e] = x;
+                    tile_m[j][e] = max(tile_m[j][e], x);
+                }
+            }
+        }
+        float factor[2][2];
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                float x = tile_m[j][e];
+                x = max(x, simd_shuffle_xor(x, ushort(2)));
+                x = max(x, simd_shuffle_xor(x, ushort(4)));
+                x = max(x, simd_shuffle_xor(x, ushort(16)));
+                float new_m = max(m[j][e], x);
+                factor[j][e] = m[j][e] > Live ? fast::exp2(m[j][e] - new_m) : 0.0f;
+                m[j][e] = new_m;
+                l[j][e] *= factor[j][e];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (short e = 0; e < 2; ++e) {
+                    float x = s[tf][j].thread_elements()[e];
+                    float p = x > Live ? fast::exp2(x - m[j][e]) : 0.0f;
+                    l[j][e] += p;
+                    s[tf][j].thread_elements()[e] = p * vs[tf];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short g = 0; g < 16; ++g) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                o[g][j].thread_elements()[0] *= factor[j][0];
+                o[g][j].thread_elements()[1] *= factor[j][1];
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int ta = min(t0 + 8 * tf + fn, tokens - 1);
+            int tb = min(t0 + 8 * tf + fn + 1, tokens - 1);
+            uint4 va = ((const device uint4*)(vbase + long(ta) * vstride))[fm];
+            uint4 vb = ((const device uint4*)(vbase + long(tb) * vstride))[fm];
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 16; ++g) {
+                char4 ca = as_type<char4>(va[g >> 2]);
+                char4 cb = as_type<char4>(vb[g >> 2]);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(ca[g & 3]);
+                a.thread_elements()[1] = float(cb[g & 3]);
+                simdgroup_multiply_accumulate(o[g][0], a, s[tf][0], o[g][0]);
+                simdgroup_multiply_accumulate(o[g][1], a, s[tf][1], o[g][1]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 2; ++e) {
+            float x = l[j][e];
+            x += simd_shuffle_xor(x, ushort(2));
+            x += simd_shuffle_xor(x, ushort(4));
+            x += simd_shuffle_xor(x, ushort(16));
+            l[j][e] = x;
+        }
+    }
+    const int total_blocks = blocks * SimdGroups;
+    const int out_block = block * SimdGroups + int(sg);
+    const long out_row = long(batch * NumKvHeads * Chunks + int(group.x)) * 16;
+    #pragma clang loop unroll(full)
+    for (short g = 0; g < 16; ++g) {
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                long row = out_row + 8 * j + fn + e;
+                partials[(row * total_blocks + out_block) * D + 16 * fm + g] =
+                    o[g][j].thread_elements()[e];
+            }
+        }
+    }
+    if ((lane & 22u) == 0u) {
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                long idx = (out_row + 8 * j + fn + e) * total_blocks + out_block;
+                sums[idx] = l[j][e];
+                maxs[idx] = m[j][e] * 0.6931471805599453f;
+            }
+        }
+    }
+"""
+
+
+@cache
+def _simd_attention_kernel(
+    repeats: int,
+    query_length: int,
+    chunks: int,
+    kv_heads: int,
+    tok_frags: int,
+    simdgroups: int,
+):
+    return mx.fast.metal_kernel(
+        name=(
+            f"affine8_simd_r{repeats}_l{query_length}_c{chunks}_h{kv_heads}_"
+            f"t{tok_frags}_s{simdgroups}"
+        ),
+        input_names=[
+            "queries",
+            "keys",
+            "key_scales",
+            "values",
+            "value_scales",
+            "valid_starts",
+            "valid_ends",
+            "mask",
+            "params",
+        ],
+        output_names=["partials", "sums", "maxs"],
+        header="#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        source=_SIMD_ATTENTION_SOURCE,
+        ensure_row_contiguous=False,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+# A launch aims for this many simdgroups, each walking at least this many tokens.
+_SIMD_TARGET_SIMDGROUPS = 1024
+_SIMD_MIN_TOKENS_PER_SIMDGROUP = 64
+_SIMD_SIMDGROUPS = 2
+_SIMD_TOKEN_FRAGMENTS = 4
+_SIMD_MAX_QUERY_LENGTH = 16
+_SIMD_LAUNCHABLE = {}
+
+
+def _simd_attention(
+    cache,
+    queries: mx.array,
+    keys_state: TurboQuantMSEState,
+    values_state: TurboQuantMSEState,
+    scale: float,
+    mask,
+    sinks: mx.array | None = None,
+    blocks: int | None = None,
+    simdgroups: int | None = None,
+    tok_frags: int | None = None,
+) -> mx.array | None:
+    """Affine8 d=128 attention on simdgroup matrices, or None when it does not apply.
+
+    The kernel assumes each token's 32 code words are contiguous, as every
+    affine8 state the cache builds is.
+    """
+    if (
+        mx.default_device() != mx.gpu
+        or not (hasattr(mx, "metal") and mx.metal.is_available())
+        or queries.ndim != 4
+        or queries.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+        or not isinstance(cache.key_codec, Affine8Codec)
+        or not isinstance(cache.value_codec, Affine8Codec)
+        or not isinstance(keys_state, TurboQuantMSEState)
+        or not isinstance(values_state, TurboQuantMSEState)
+        or keys_state.indices.ndim != 4
+        or values_state.indices.ndim != 4
+        or keys_state.norms.ndim != 3
+        or values_state.norms.ndim != 3
+    ):
+        return None
+    batch, query_heads, query_length, dim = queries.shape
+    kv_heads = keys_state.norms.shape[1]
+    tokens = _state_length(keys_state)
+    if (
+        dim != 128
+        or cache.key_codec.dim != 128
+        or cache.value_codec.dim != 128
+        or kv_heads <= 0
+        or query_heads % kv_heads
+        or not 1 <= query_length <= _SIMD_MAX_QUERY_LENGTH
+        or keys_state.norms.shape[:2] != (batch, kv_heads)
+        or values_state.norms.shape != keys_state.norms.shape
+        or keys_state.indices.shape[:3] != keys_state.norms.shape
+        or values_state.indices.shape != keys_state.indices.shape
+        or keys_state.indices.shape[-1] != 32
+        or keys_state.indices.dtype != mx.uint32
+        or values_state.indices.dtype != mx.uint32
+        or keys_state.norms.dtype not in (mx.float16, mx.float32)
+        or values_state.norms.dtype != keys_state.norms.dtype
+        or (sinks is not None and sinks.size != query_heads)
+        or tokens < 1
+        or _state_length(values_state) != tokens
+    ):
+        return None
+
+    is_batch = isinstance(cache, (BatchAffine4KVCache, BatchAffine8KVCache))
+    valid_starts = (
+        cache.left_padding.astype(mx.int32)
+        if is_batch
+        else mx.zeros((batch,), dtype=mx.int32)
+    )
+    causal = isinstance(mask, str) and mask == "causal"
+    has_mask = isinstance(mask, mx.array)
+    if has_mask:
+        if mask.dtype != mx.bool_:
+            return None
+    elif mask is None or causal:
+        mask = mx.array(True)
+    else:
+        return None
+    row_ends = getattr(cache, "_row_ends", None) if is_batch else None
+    if row_ends is not None and len(row_ends) == batch:
+        valid_ends = mx.array([min(int(e), tokens) for e in row_ends], dtype=mx.int32)
+    else:
+        valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
+
+    repeats = query_heads // kv_heads
+    total_rows = repeats * query_length
+    chunks = (total_rows + 15) // 16
+    head_rows = chunks * 16
+    simdgroups = simdgroups or _SIMD_SIMDGROUPS
+    tok_frags = tok_frags or _SIMD_TOKEN_FRAGMENTS
+    tiles = (tokens + 8 * tok_frags - 1) // (8 * tok_frags)
+    if blocks is None:
+        by_work = tokens // (_SIMD_MIN_TOKENS_PER_SIMDGROUP * simdgroups)
+        by_gpu = _SIMD_TARGET_SIMDGROUPS // (batch * kv_heads * chunks * simdgroups)
+        blocks = min(by_work, by_gpu)
+    blocks = max(1, min(int(blocks), tiles))
+    total_blocks = blocks * simdgroups
+    has_sinks = sinks is not None
+    signature = (
+        repeats,
+        query_length,
+        chunks,
+        kv_heads,
+        tok_frags,
+        simdgroups,
+        keys_state.norms.dtype,
+        has_mask,
+        has_sinks,
+    )
+    if _SIMD_LAUNCHABLE.get(signature) is False:
+        return None
+
+    grouped = queries.reshape(batch, kv_heads, repeats, query_length, dim)
+    rotated = cache.key_codec.prepare_queries(grouped).reshape(
+        batch, query_heads, query_length, dim
+    )
+    row_sinks = mx.zeros((1,), dtype=mx.float32)
+    if has_sinks:
+        row_sinks = mx.broadcast_to(
+            sinks.astype(mx.float32).reshape(1, kv_heads, repeats, 1),
+            (batch, kv_heads, repeats, query_length),
+        ).reshape(batch, kv_heads, total_rows)
+        if head_rows > total_rows:
+            row_sinks = mx.concatenate(
+                [
+                    row_sinks,
+                    mx.zeros((batch, kv_heads, head_rows - total_rows), mx.float32),
+                ],
+                axis=-1,
+            )
+        row_sinks = mx.contiguous(row_sinks).reshape(-1)
+    rows = batch * kv_heads * head_rows
+    try:
+        partials, sums, maxs = _simd_attention_kernel(
+            repeats, query_length, chunks, kv_heads, tok_frags, simdgroups
+        )(
+            inputs=[
+                rotated,
+                keys_state.indices,
+                keys_state.norms,
+                values_state.indices,
+                values_state.norms,
+                valid_starts,
+                valid_ends,
+                mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
+                mx.array(
+                    [tokens, blocks, _float_bits(float(scale)), int(causal)],
+                    dtype=mx.uint32,
+                ),
+            ],
+            template=[
+                ("Repeats", repeats),
+                ("QueryLength", query_length),
+                ("Chunks", chunks),
+                ("NumKvHeads", kv_heads),
+                ("TokFrags", tok_frags),
+                ("SimdGroups", simdgroups),
+                ("HasMask", has_mask),
+            ],
+            output_shapes=[
+                (rows, total_blocks, dim),
+                (rows, total_blocks),
+                (rows, total_blocks),
+            ],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+            grid=(kv_heads * chunks * 32 * simdgroups, batch, blocks),
+            threadgroup=(32 * simdgroups, 1, 1),
+        )
+        rotated_output = _mpp_reduce_kernel(dim)(
+            inputs=[
+                partials,
+                sums,
+                maxs,
+                row_sinks,
+                mx.array([tokens, total_blocks, 0, 0], dtype=mx.uint32),
+            ],
+            template=[("Dim", dim), ("HasSinks", has_sinks)],
+            output_shapes=[(batch, kv_heads, head_rows, dim)],
+            output_dtypes=[mx.float32],
+            grid=(rows * dim, 1, 1),
+            threadgroup=(dim, 1, 1),
+        )[0]
+        if head_rows > total_rows:
+            rotated_output = rotated_output[:, :, :total_rows]
+        output = cache.value_codec._rotate_inverse(
+            rotated_output.reshape(batch, kv_heads, repeats, query_length, dim)
+        )
+        output = output.reshape(batch, query_heads, query_length, dim).astype(
+            queries.dtype
+        )
+        if signature not in _SIMD_LAUNCHABLE:
+            mx.eval(output)
+            _SIMD_LAUNCHABLE[signature] = True
+            logger.info(
+                "Affine8 simdgroup attention active (d=%d, repeats=%d, rows=%d)",
+                dim,
+                repeats,
+                query_length,
+            )
+        return output
+    except (RuntimeError, ValueError) as error:
+        if is_command_buffer_error(error):
+            raise
+        _SIMD_LAUNCHABLE[signature] = False
+        logger.warning(
+            "Affine8 simdgroup attention unavailable for r=%d l=%d; "
+            "using portable attention",
+            repeats,
+            query_length,
+        )
+        logger.debug("Simdgroup attention launch failure", exc_info=True)
+        return None
+
+
 def _float_bits(value: float) -> int:
     return struct.unpack("I", struct.pack("f", value))[0]
 
@@ -1388,12 +1900,13 @@ def _native_attention(
             raise
         _NATIVE_LAUNCHABLE[signature] = False
         logger.warning(
-            "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d; "
-            "using portable attention",
+            "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d (%s); "
+            "using the simdgroup kernel where it applies, else portable attention",
             cache.key_codec.bits,
             dim,
             repeats,
             query_length,
+            str(error).strip().splitlines()[0][:160] if str(error).strip() else "",
         )
         logger.debug("TensorOps launch failure", exc_info=True)
         return None
@@ -1798,6 +2311,10 @@ class Affine4KVCache(TurboQuantKVCache):
         output = _native_attention(
             self, queries, keys_state, values_state, scale, mask, sinks
         )
+        if output is None:
+            output = _simd_attention(
+                self, queries, keys_state, values_state, scale, mask, sinks
+            )
         if output is not None:
             return output
         effective_mask = self._attention_mask(
