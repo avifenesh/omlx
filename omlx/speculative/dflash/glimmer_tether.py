@@ -1,0 +1,758 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tether block drafter for Muse Glimmer 1.5 (Myron `Qwen4TetherModel`, target_family "glimmer").
+
+The Tether drafts a block of tokens after the newest committed token (the bonus)
+from three target features at the anchor (the position before the bonus):
+
+- the target's backbone output after its final norm,
+- the K/V of the target's upper full-attention layers (NoPE on Glimmer), read
+  in place from the serving cache over a sink + local window,
+- the target's embedding and lm_head, borrowed, never copied.
+
+It keeps no KV cache of its own: per row it only remembers the last hidden.
+The forward mirrors `myron/tether/model.py` (v4, hc_count 1, no PLE, no GDN
+readout, no selector, top-k token feedback from slot 0). Logits are the raw
+lm_head scores the Tether was trained against; Glimmer's output multiplier and
+softcap are monotonic, so the greedy choice does not need them.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+from collections.abc import Iterable, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
+from ...patches.mlx_lm_mtp import batch_generator as bg
+
+logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class GlimmerTetherConfig:
+    model_type: str = "qwen4_tether"
+    tether_version: int = 4
+    target_model_type: str = "muse_glimmer_text"
+    target_family: str = "glimmer"
+    hidden_size: int = 6656
+    hc_count: int = 1
+    use_anchor_residual: bool = False
+    clamp_feedback_gate: bool = False
+    d_draft: int = 1536
+    intermediate_size: int = 3072
+    num_draft_layers: int = 4
+    max_block_size: int = 8
+    default_block_size: int = 8
+    target_kv_layer_ids: tuple[int, ...] = (39, 43, 47, 51)
+    target_kv_nope: tuple[bool, ...] = ()
+    target_num_kv_heads: int = 2
+    target_head_dim: int = 128
+    cross_num_q_heads: int = 8
+    self_num_heads: int = 12
+    self_head_dim: int = 128
+    rotary_dim: int = 128
+    rope_theta: float = 500_000.0
+    kv_window_size: int = 128
+    kv_sink_tokens: int = 8
+    rms_norm_eps: float = 1e-5
+    vocab_size: int = 202048
+    shortlist_k: int = 64
+    feedback_from_slot0: bool = True
+    use_dynamic_conv: bool = True
+    conv_kernel_size: int = 2
+    conv_group_size: int = 16
+    split_swiglu_proj: bool = True
+    feedback_dim: int = 768
+    eos_token_id: int = 200001
+    # Features this runtime does not implement; a checkpoint that sets them is refused.
+    use_gdn_state_readout: bool = False
+    use_trilinear_selector: bool = False
+    use_ple_ngram: bool = False
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> GlimmerTetherConfig:
+        valid = {f.name for f in dataclasses.fields(cls)}
+        merged = {k: v for k, v in d.items() if k in valid}
+        for key in ("target_kv_layer_ids",):
+            if key in merged:
+                merged[key] = tuple(int(x) for x in merged[key])
+        if "target_kv_nope" in merged:
+            merged["target_kv_nope"] = tuple(bool(x) for x in merged["target_kv_nope"])
+        cfg = cls(**merged)
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        unsupported = [
+            name
+            for name in ("use_gdn_state_readout", "use_trilinear_selector", "use_ple_ngram", "use_anchor_residual")
+            if getattr(self, name)
+        ]
+        if self.tether_version < 2 or self.hc_count != 1:
+            unsupported.append(f"tether_version={self.tether_version} hc_count={self.hc_count}")
+        if unsupported:
+            raise ValueError(f"Glimmer Tether runtime does not support: {', '.join(unsupported)}")
+
+    def layer_nope(self, index: int) -> bool:
+        return bool(self.target_kv_nope[index]) if index < len(self.target_kv_nope) else False
+
+
+def is_glimmer_tether_config(config: dict[str, Any]) -> bool:
+    return config.get("model_type") == "qwen4_tether" and (
+        config.get("target_family") == "glimmer"
+        or config.get("target_model_type") == "muse_glimmer_text"
+    )
+
+
+# --- modules (names mirror the Myron state dict) ------------------------------
+
+
+class ZeroCenteredRMSNorm(nn.Module):
+    """`(1 + w) * x * rsqrt(mean(x^2) + eps)` in float32, cast back."""
+
+    def __init__(self, dim: int, eps: float):
+        super().__init__()
+        self.eps = eps
+        self.weight = mx.zeros((dim,))
+
+    def __call__(self, x: mx.array) -> mx.array:
+        xf = x.astype(mx.float32)
+        normed = xf * mx.rsqrt(mx.mean(mx.square(xf), axis=-1, keepdims=True) + self.eps)
+        return (normed * (1.0 + self.weight.astype(mx.float32))).astype(x.dtype)
+
+
+class PerStreamZeroCenteredRMSNorm(nn.Module):
+    def __init__(self, hc_count: int, hidden_size: int, eps: float):
+        super().__init__()
+        self.hc_count, self.hidden_size, self.eps = hc_count, hidden_size, eps
+        self.weight = mx.zeros((hc_count, hidden_size))
+
+    def __call__(self, x: mx.array) -> mx.array:
+        shape = x.shape
+        xf = x.reshape(*shape[:-1], self.hc_count, self.hidden_size).astype(mx.float32)
+        normed = xf * mx.rsqrt(mx.mean(mx.square(xf), axis=-1, keepdims=True) + self.eps)
+        return (normed * (1.0 + self.weight.astype(mx.float32))).astype(x.dtype).reshape(shape)
+
+
+def _rotate_half(x: mx.array) -> mx.array:
+    half = x.shape[-1] // 2
+    return mx.concatenate([-x[..., half:], x[..., :half]], axis=-1)
+
+
+def _apply_partial_neox_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    rot = cos.shape[-1]
+    x_rot, x_pass = x[..., :rot], x[..., rot:]
+    rotated = x_rot * cos + _rotate_half(x_rot) * sin
+    return mx.concatenate([rotated, x_pass], axis=-1) if x_pass.shape[-1] else rotated
+
+
+class GroupedDynamicCausalConv(nn.Module):
+    """Input-dependent grouped causal convolution over the block axis (two kernel sets)."""
+
+    def __init__(self, hidden_size: int, kernel_size: int, group_size: int):
+        super().__init__()
+        self.hidden_size, self.kernel_size, self.group_size = hidden_size, kernel_size, group_size
+        self.groups = hidden_size // group_size
+        self.base_kernel = mx.zeros((2, kernel_size, hidden_size))
+        self.kernel_projection = nn.Linear(hidden_size, 2 * kernel_size * self.groups, bias=False)
+
+    def _convolve(self, hidden: mx.array, dyn: mx.array, set_idx: int) -> mx.array:
+        """`hidden: [N, K, H]`, `dyn: [N, K, 2, KS, G]`."""
+        n, k_len, _ = hidden.shape
+        blocks = hidden.reshape(n, k_len, self.groups, self.group_size).astype(mx.float32)
+        base = self.base_kernel[set_idx].astype(mx.float32).reshape(self.kernel_size, self.groups, self.group_size)
+        dyn_f = dyn[:, :, set_idx].astype(mx.float32)[..., None]  # [N, K, KS, G, 1]
+        acc = None
+        for offset in range(self.kernel_size):
+            if offset == 0:
+                vals = blocks
+            elif offset < k_len:
+                vals = mx.pad(blocks[:, :-offset], [(0, 0), (offset, 0), (0, 0), (0, 0)])
+            else:
+                continue
+            term = (base[offset][None, None] + dyn_f[:, :, offset]) * vals
+            acc = term if acc is None else acc + term
+        return acc.astype(hidden.dtype).reshape(hidden.shape)
+
+    def prepare(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+        shape = hidden.shape
+        flat = hidden.reshape(-1, shape[-2], shape[-1])
+        dyn = self.kernel_projection(flat).reshape(
+            flat.shape[0], flat.shape[1], 2, self.kernel_size, self.groups
+        )
+        return self._convolve(flat, dyn, 0).reshape(shape), dyn
+
+    def finish(self, hidden: mx.array, dyn: mx.array) -> mx.array:
+        shape = hidden.shape
+        flat = hidden.reshape(-1, shape[-2], shape[-1])
+        return self._convolve(flat, dyn, 1).reshape(shape)
+
+
+class TargetKvCrossAttention(nn.Module):
+    def __init__(self, cfg: GlimmerTetherConfig, nope: bool):
+        super().__init__()
+        self.nope = nope
+        self.num_kv_heads = cfg.target_num_kv_heads
+        self.num_q_heads = cfg.cross_num_q_heads
+        self.head_dim = cfg.target_head_dim
+        self.scale = self.head_dim**-0.5
+        self.pre_norm = ZeroCenteredRMSNorm(cfg.d_draft, cfg.rms_norm_eps)
+        self.q_proj = nn.Linear(cfg.d_draft, self.num_q_heads * self.head_dim, bias=False)
+        self.q_norm = ZeroCenteredRMSNorm(self.head_dim, cfg.rms_norm_eps)
+        self.o_proj = nn.Linear(self.num_q_heads * self.head_dim, cfg.d_draft, bias=False)
+        self.gate = mx.ones((cfg.d_draft,))
+
+    def __call__(self, h, keys, values, cos_sin, mask=None):
+        """`h: [B, K, d]`, `keys/values: [B, H_kv, L, D]`, `mask: [B, 1, K, L]` bool or None."""
+        batch, k_len, _ = h.shape
+        q = self.q_proj(self.pre_norm(h)).reshape(batch, k_len, self.num_q_heads, self.head_dim)
+        q = self.q_norm(q).transpose(0, 2, 1, 3)
+        if not self.nope:
+            q = _apply_partial_neox_rope(q, *cos_sin)
+        out = mx.fast.scaled_dot_product_attention(
+            q, keys.astype(q.dtype), values.astype(q.dtype), scale=self.scale, mask=mask
+        )
+        out = out.transpose(0, 2, 1, 3).reshape(batch, k_len, -1)
+        return self.o_proj(out) * mx.tanh(self.gate).astype(h.dtype)
+
+
+class BlockSelfAttention(nn.Module):
+    def __init__(self, cfg: GlimmerTetherConfig):
+        super().__init__()
+        self.num_heads, self.head_dim = cfg.self_num_heads, cfg.self_head_dim
+        self.scale = self.head_dim**-0.5
+        self.pre_norm = ZeroCenteredRMSNorm(cfg.d_draft, cfg.rms_norm_eps)
+        self.qkv_proj = nn.Linear(cfg.d_draft, 3 * cfg.d_draft, bias=False)
+        self.o_proj = nn.Linear(cfg.d_draft, cfg.d_draft, bias=False)
+        self.adj_proj = nn.Linear(cfg.d_draft, cfg.d_draft, bias=False)
+        self.adj_gate = mx.ones((cfg.d_draft,))
+
+    def forward_prenormed(self, normed: mx.array) -> mx.array:
+        batch, k_len, d = normed.shape
+        q, k, v = mx.split(self.qkv_proj(normed), 3, axis=-1)
+        q, k, v = (
+            t.reshape(batch, k_len, self.num_heads, self.head_dim).transpose(0, 2, 1, 3) for t in (q, k, v)
+        )
+        attn = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=self.scale, mask="causal" if k_len > 1 else None
+        )
+        out = self.o_proj(attn.transpose(0, 2, 1, 3).reshape(batch, k_len, d))
+        if k_len > 1:
+            prev = mx.pad(normed[:, :-1], [(0, 0), (1, 0), (0, 0)])
+            out = out + self.adj_proj(prev) * mx.tanh(self.adj_gate).astype(normed.dtype)
+        return out
+
+
+class SwiGluMlp(nn.Module):
+    def __init__(self, cfg: GlimmerTetherConfig):
+        super().__init__()
+        self.split_proj = cfg.split_swiglu_proj
+        self.pre_norm = ZeroCenteredRMSNorm(cfg.d_draft, cfg.rms_norm_eps)
+        if self.split_proj:
+            self.gate_proj = nn.Linear(cfg.d_draft, cfg.intermediate_size, bias=False)
+            self.up_proj = nn.Linear(cfg.d_draft, cfg.intermediate_size, bias=False)
+        else:
+            self.gate_up_proj = nn.Linear(cfg.d_draft, 2 * cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.d_draft, bias=False)
+
+    def forward_prenormed(self, normed: mx.array) -> mx.array:
+        if self.split_proj:
+            gate, up = self.gate_proj(normed), self.up_proj(normed)
+        else:
+            gate, up = mx.split(self.gate_up_proj(normed), 2, axis=-1)
+        return self.down_proj(nn.silu(gate) * up)
+
+
+class TokenFeedbackCell(nn.Module):
+    def __init__(self, cfg: GlimmerTetherConfig):
+        super().__init__()
+        self.eff_dim = cfg.feedback_dim if cfg.feedback_dim > 0 else cfg.d_draft
+        self.clamp_gate = cfg.clamp_feedback_gate
+        self.u_norm = ZeroCenteredRMSNorm(cfg.d_draft, cfg.rms_norm_eps)
+        if cfg.feedback_dim > 0:
+            self.u_proj = nn.Linear(cfg.d_draft, self.eff_dim, bias=False)
+        self.tok_proj = nn.Linear(cfg.hidden_size, self.eff_dim, bias=False)
+        self.gate_up = nn.Linear(3 * self.eff_dim, 2 * self.eff_dim, bias=False)
+        self.state_proj = nn.Linear(self.eff_dim, self.eff_dim, bias=False)
+        self.state_norm = ZeroCenteredRMSNorm(self.eff_dim, cfg.rms_norm_eps)
+        self.out_proj = nn.Linear(self.eff_dim, cfg.hidden_size, bias=False)
+        self.gate = mx.full((cfg.hidden_size,), 0.5)
+
+    def project_u(self, u: mx.array) -> mx.array:
+        normed = self.u_norm(u)
+        return self.u_proj(normed) if "u_proj" in self else normed
+
+    def step(self, u_feat, prev_tok_emb, state):
+        t_feat = self.tok_proj(prev_tok_emb)
+        s_in = state if self.clamp_gate else self.state_norm(state)
+        g, up = mx.split(self.gate_up(mx.concatenate([u_feat, t_feat, s_in], axis=-1)), 2, axis=-1)
+        state = state + self.state_proj(nn.silu(g) * up)
+        gate = mx.tanh(self.gate) if self.clamp_gate else self.gate
+        return self.out_proj(self.state_norm(state)) * gate.astype(u_feat.dtype), state
+
+
+class TetherLayer(nn.Module):
+    def __init__(self, cfg: GlimmerTetherConfig, index: int):
+        super().__init__()
+        self.ctx_attn = TargetKvCrossAttention(cfg, cfg.layer_nope(index))
+        self.blk_attn = BlockSelfAttention(cfg)
+        self.mlp = SwiGluMlp(cfg)
+        if cfg.use_dynamic_conv:
+            self.attention_conv = GroupedDynamicCausalConv(cfg.d_draft, cfg.conv_kernel_size, cfg.conv_group_size)
+            self.mlp_conv = GroupedDynamicCausalConv(cfg.d_draft, cfg.conv_kernel_size, cfg.conv_group_size)
+
+    def __call__(self, h, keys, values, cos_sin, mask=None):
+        h = h + self.ctx_attn(h, keys, values, cos_sin, mask)
+        normed = self.blk_attn.pre_norm(h)
+        if "attention_conv" in self:
+            x, dyn = self.attention_conv.prepare(normed)
+            h = h + self.attention_conv.finish(self.blk_attn.forward_prenormed(x), dyn)
+        else:
+            h = h + self.blk_attn.forward_prenormed(normed)
+        normed = self.mlp.pre_norm(h)
+        if "mlp_conv" in self:
+            x, dyn = self.mlp_conv.prepare(normed)
+            h = h + self.mlp_conv.finish(self.mlp.forward_prenormed(x), dyn)
+        else:
+            h = h + self.mlp.forward_prenormed(normed)
+        return h
+
+
+class GlimmerTetherModel(nn.Module):
+    def __init__(self, cfg: GlimmerTetherConfig):
+        super().__init__()
+        self.config = cfg
+        d = cfg.d_draft
+        self.enorm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.hc_norm = PerStreamZeroCenteredRMSNorm(cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
+        self.hc_proj = nn.Linear(cfg.hc_count * cfg.hidden_size, 2 * d, bias=False)
+        self.tok_in_proj = nn.Linear(cfg.hidden_size, d, bias=False)
+        self.slot_hc_gate = mx.ones((cfg.max_block_size, d))
+        self.slot_ctx_bias = mx.zeros((cfg.max_block_size, d))
+        self.slot_ctx_scale = mx.full((cfg.max_block_size, d), 0.5)
+        self.slot_bonus_gate = mx.ones((cfg.max_block_size, d))
+        self.slot_embeddings = mx.zeros((cfg.max_block_size, d))
+        self.layers = [TetherLayer(cfg, i) for i in range(cfg.num_draft_layers)]
+        self.final_norm = ZeroCenteredRMSNorm(d, cfg.rms_norm_eps)
+        self.out_proj = nn.Linear(d, cfg.hidden_size, bias=False)
+        self.pre_head_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.token_feedback = TokenFeedbackCell(cfg)
+        self._inv_freq = 1.0 / (
+            cfg.rope_theta ** (mx.arange(0, cfg.rotary_dim, 2, dtype=mx.float32) / cfg.rotary_dim)
+        )
+
+    @property
+    def dtype(self) -> mx.Dtype:
+        return self.slot_embeddings.dtype
+
+    def rope_cos_sin(self, anchor_pos: mx.array, k_blk: int, dtype) -> tuple[mx.array, mx.array]:
+        """`anchor_pos: [B]` -> cos/sin `[B, 1, K, rotary_dim]` at positions anchor + slot."""
+        pos = anchor_pos.astype(mx.float32)[:, None] + mx.arange(k_blk, dtype=mx.float32)[None]
+        freqs = pos[..., None] * self._inv_freq
+        emb = mx.concatenate([freqs, freqs], axis=-1)
+        return mx.cos(emb).astype(dtype)[:, None], mx.sin(emb).astype(dtype)[:, None]
+
+    def forward_features(self, bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks=None):
+        """`bonus_emb, anchor_hidden: [B, H]` -> `(u_slots [B, K, d], base_hidden [B, K, H])`."""
+        dt = self.dtype
+        hc_val, hc_ctx = mx.split(self.hc_proj(self.hc_norm(anchor_hidden.astype(dt))), 2, axis=-1)
+        b_feat = self.tok_in_proj(self.enorm(bonus_emb.astype(dt)))
+        h = (
+            hc_val[:, None] * self.slot_hc_gate[:k_blk]
+            + nn.silu(hc_ctx[:, None] + self.slot_ctx_bias[:k_blk]) * self.slot_ctx_scale[:k_blk]
+            + b_feat[:, None] * self.slot_bonus_gate[:k_blk]
+            + self.slot_embeddings[:k_blk]
+        )
+        cos_sin = self.rope_cos_sin(anchor_pos, k_blk, dt)
+        for i, layer in enumerate(self.layers):
+            keys, values = kv_pairs[i]
+            h = layer(h, keys, values, cos_sin, None if masks is None else masks[i])
+        base_hidden = self.pre_head_norm(self.out_proj(self.final_norm(h)))
+        return h, base_hidden
+
+
+def load_glimmer_tether_model(path: str | Path, dtype: mx.Dtype | None = mx.bfloat16) -> GlimmerTetherModel:
+    """Build the model from a Myron checkpoint dir (config.json + model.safetensors)."""
+    local = Path(path)
+    cfg = GlimmerTetherConfig.from_dict(json.loads((local / "config.json").read_text()))
+    model = GlimmerTetherModel(cfg)
+    weights: dict[str, mx.array] = {}
+    for shard in sorted(local.glob("*.safetensors")):
+        weights.update(mx.load(str(shard)))
+    if not weights:
+        raise FileNotFoundError(f"No .safetensors files in {local}")
+    weights = {k: v for k, v in weights.items() if not k.startswith("rotary_emb.")}
+    if dtype is not None:
+        weights = {k: v.astype(dtype) for k, v in weights.items()}
+    model.load_weights(list(weights.items()), strict=True)
+    mx.eval(model.parameters())
+    return model
+
+
+# --- target access --------------------------------------------------------
+
+
+def _row_window(cache: Any, row: int, window: int, sink: int) -> tuple[Any, Any, list[tuple[int, int]], int]:
+    """Physical column spans of `row` the Tether attends, and its logical length.
+
+    Training attends positions `<= anchor` restricted to the first `sink` tokens
+    plus the newest `window - sink` (all of them while the context fits the window).
+    """
+    inner = getattr(cache, "kv_cache", cache)
+    raw_k = getattr(inner, "_keys", None)
+    raw_v = getattr(inner, "_values", None)
+    if raw_k is None or raw_v is None:
+        raw_k, raw_v = inner.keys, inner.values
+    offset = inner.offset
+    length = int(offset) if isinstance(offset, int) else int(offset[row].item())
+    if isinstance(offset, int):
+        phys_end = offset
+    else:
+        row_ends = getattr(inner, "_row_ends", None)
+        if row_ends is not None:
+            phys_end = int(row_ends[row])
+        elif isinstance(getattr(inner, "_phys_end", None), int):
+            phys_end = int(inner._phys_end)
+        else:
+            phys_end = int(inner._idx)
+    lpad = phys_end - length
+    if length <= window:
+        spans = [(lpad, phys_end)]
+    elif sink > 0:
+        spans = [(lpad, lpad + sink), (phys_end - (window - sink), phys_end)]
+    else:
+        spans = [(phys_end - window, phys_end)]
+    return inner, (raw_k, raw_v), spans, length
+
+
+def _slice_tokens(state: Any, row: int, spans: list[tuple[int, int]]):
+    """Token columns of one row from a dense `[B, H, T, D]` array or a packed state."""
+    if isinstance(state, mx.array):
+        parts = [state[row : row + 1, :, a:b] for a, b in spans]
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
+    fields = []
+    for field in state:
+        parts = [field[row : row + 1, :, a:b] for a, b in spans]
+        fields.append(parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2))
+    return type(state)(*fields)
+
+
+def read_target_kv(cache: Any, row: int, window: int, sink: int, dtype) -> tuple[mx.array, mx.array, int]:
+    """Return the attended `(K, V)` of one row `[1, H_kv, n, D]` and its logical length.
+
+    Dense caches are sliced without copying the cache; 8-bit/4-bit packed caches
+    (affine, TurboQuant) dequantize only the window.
+    """
+    inner, (raw_k, raw_v), spans, length = _row_window(cache, row, window, sink)
+    keys, values = _slice_tokens(raw_k, row, spans), _slice_tokens(raw_v, row, spans)
+    if not isinstance(keys, mx.array):
+        if getattr(inner, "key_codec", None) is None:
+            inner.rebuild_codecs(*inner.state)
+        keys = inner.key_codec.dequantize(keys)
+        values = inner.value_codec.dequantize(values)
+    return keys.astype(dtype), values.astype(dtype), length
+
+
+def _affine_head(lm_head: Any):
+    for cand in (lm_head, getattr(lm_head, "_orig_linear", None)):
+        if isinstance(cand, nn.QuantizedLinear) and getattr(cand, "mode", "affine") == "affine" and "bias" not in cand:
+            return cand
+    return None
+
+
+def tether_draft(
+    model: GlimmerTetherModel,
+    *,
+    embed_tokens,
+    lm_head,
+    anchor_hidden: mx.array,
+    bonus_id: mx.array,
+    kv_pairs,
+    anchor_pos: mx.array,
+    k_blk: int,
+    masks=None,
+    return_scores: bool = False,
+):
+    """Greedy block draft with top-k token feedback. `anchor_hidden: [B, H]`, `bonus_id: [B]`.
+
+    Returns `tokens [B, K]` (and the per-slot candidate scores and ids when asked).
+    """
+    cfg = model.config
+    bonus_emb = embed_tokens(bonus_id)
+    u_slots, base_hidden = model.forward_features(bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks)
+    base_logits = lm_head(base_hidden)  # [B, K, V]
+    k_cand = min(cfg.shortlist_k, int(base_logits.shape[-1]))
+    fb = model.token_feedback
+    qhead = _affine_head(lm_head)
+    dense_w = getattr(lm_head, "weight", None) if isinstance(lm_head, nn.Linear) else None
+
+    def candidates(logits):
+        idx = mx.argpartition(-logits, k_cand - 1, axis=-1)[..., :k_cand].astype(mx.uint32)
+        return idx, mx.take_along_axis(logits, idx, axis=-1).astype(mx.float32)
+
+    def delta_scores(delta, ids):
+        # delta: [B, H]; ids: [B, C] -> [B, C]
+        if qhead is not None:
+            w, s, b = qhead.weight[ids], qhead.scales[ids], qhead.biases[ids]
+            out = mx.quantized_matmul(
+                delta[:, None, None, :], w, s, b, transpose=True, group_size=qhead.group_size, bits=qhead.bits
+            )
+            return out.reshape(ids.shape).astype(mx.float32)
+        if dense_w is not None:
+            rows = dense_w[ids].astype(delta.dtype)  # [B, C, H]
+            return (rows @ delta[:, :, None]).squeeze(-1).astype(mx.float32)
+        return mx.take_along_axis(lm_head(delta), ids, axis=-1).astype(mx.float32)
+
+    batch = int(bonus_id.shape[0])
+    chosen, scores_out, ids_out = [], [], []
+    state = mx.zeros((batch, fb.eff_dim), dtype=u_slots.dtype)
+    if cfg.feedback_from_slot0:
+        top_ids, top_vals = candidates(base_logits)
+        u_feat = fb.project_u(u_slots)
+        prev_emb = bonus_emb
+        for s in range(k_blk):
+            delta, state = fb.step(u_feat[:, s], model.enorm(prev_emb.astype(u_slots.dtype)), state)
+            scores = top_vals[:, s] + delta_scores(delta, top_ids[:, s])
+            nxt = mx.take_along_axis(top_ids[:, s], mx.argmax(scores, axis=-1, keepdims=True), axis=-1)[:, 0]
+            chosen.append(nxt)
+            scores_out.append(scores)
+            ids_out.append(top_ids[:, s])
+            if s + 1 < k_blk:
+                prev_emb = embed_tokens(nxt)
+    else:
+        tok0 = mx.argmax(base_logits[:, 0], axis=-1).astype(mx.uint32)
+        chosen.append(tok0)
+        if k_blk > 1:
+            top_ids, top_vals = candidates(base_logits[:, 1:])
+            u_feat = fb.project_u(u_slots[:, 1:])
+            for s in range(k_blk - 1):
+                delta, state = fb.step(u_feat[:, s], model.enorm(embed_tokens(chosen[-1]).astype(u_slots.dtype)), state)
+                scores = top_vals[:, s] + delta_scores(delta, top_ids[:, s])
+                nxt = mx.take_along_axis(top_ids[:, s], mx.argmax(scores, axis=-1, keepdims=True), axis=-1)[:, 0]
+                chosen.append(nxt)
+                scores_out.append(scores)
+                ids_out.append(top_ids[:, s])
+    tokens = mx.stack(chosen, axis=1).astype(mx.uint32)
+    if return_scores:
+        return tokens, u_slots, base_hidden, base_logits, scores_out, ids_out
+    return tokens
+
+
+# --- engine adapter ----------------------------------------------------------
+
+
+class GlimmerTetherDrafter:
+    """oMLX block drafter: the Lightning MTP draft-job interface over a Glimmer Tether.
+
+    Each row keeps only its newest last-layer hidden; K/V comes from the
+    target's own cache at draft time, after the cycle's rollback.
+    """
+
+    kind = "tether"
+
+    def __init__(self, model: GlimmerTetherModel, target_language_model: Any, *, block_size: int,
+                 source_path: str, adaptive: bool = True, window_size: int | None = None):
+        self.model = model
+        self.language_model = target_language_model
+        self.source_path = source_path
+        text = target_language_model.model
+        n_layers = len(text.layers)
+        cfg = model.config
+        if max(cfg.target_kv_layer_ids) >= n_layers:
+            raise ValueError(f"Tether reads target layers {cfg.target_kv_layer_ids}, target has {n_layers}")
+        hidden = int(getattr(getattr(target_language_model, "args", None), "hidden_size", cfg.hidden_size))
+        if hidden != cfg.hidden_size:
+            raise ValueError(f"Tether hidden {cfg.hidden_size} != target hidden {hidden}")
+        self.final_norm = text.norm
+        self.target_layer_ids = [n_layers - 1]
+        self.kv_layer_ids = tuple(cfg.target_kv_layer_ids)
+        self.kv_window = int(window_size or cfg.kv_window_size)
+        self.kv_sink = min(int(cfg.kv_sink_tokens), max(0, self.kv_window - 1))
+        self.block_size = int(block_size)
+        self.depth = max(1, self.block_size - 1)
+        self.adaptive = bool(adaptive)
+        self.context_copy = False
+        self.query_windows = False
+        self.scope_uids: tuple | None = None
+        self._last_hidden: dict[Any, mx.array] = {}
+        self._request_seeds: dict[str, mx.array] = {}
+        self._uid_requests: dict[Any, str] = {}
+
+    @property
+    def window(self) -> int:
+        return self.kv_window
+
+    def depth_controller_factory(self, gen_batch: Any):
+        return None
+
+    def _proposal_count(self, state: Any) -> int:
+        count = min(self.depth, int(getattr(state, "depth", 0) or self.depth))
+        controller = getattr(state, "controller", None)
+        if controller is not None:
+            count = max(1, min(count, int(controller.cur)))
+        return count
+
+    # row bookkeeping
+    def seed(self, uid: Any, captured: Sequence[mx.array]) -> None:
+        if captured:
+            self._last_hidden[uid] = captured[-1][:, -1, :]
+
+    def observe(self, uids: Iterable[Any], captured: Sequence[mx.array] | None) -> None:
+        if not captured:
+            return
+        last = captured[-1]
+        for idx, uid in enumerate(uids):
+            if idx < last.shape[0]:
+                self._last_hidden[uid] = last[idx : idx + 1, -1, :]
+
+    def seed_request(self, request_id: str, captured: Sequence[mx.array], position: int | None = None, *, start: int = 0) -> None:
+        del position, start
+        if captured:
+            self._request_seeds[request_id] = captured[-1][:, -1, :]
+
+    def prepare_request(self, request_id: str, prompt_tokens: Any, prefix_len: int = 0) -> int:
+        return 0
+
+    def bind_uid(self, request_id: str, uid: Any) -> None:
+        self._uid_requests[uid] = request_id
+        seed = self._request_seeds.pop(request_id, None)
+        if seed is not None:
+            self._last_hidden[uid] = seed
+
+    def release_request(self, request_id: str, tokens: Any = None) -> None:
+        self._request_seeds.pop(request_id, None)
+
+    @contextmanager
+    def decode_scope(self, uids: Iterable[Any]):
+        prev = self.scope_uids
+        self.scope_uids = tuple(uids)
+        try:
+            yield
+        finally:
+            self.scope_uids = prev
+
+    def release(self, uids: Iterable[Any]) -> None:
+        for uid in uids:
+            self._last_hidden.pop(uid, None)
+            req = self._uid_requests.pop(uid, None)
+            if req is not None:
+                self._request_seeds.pop(req, None)
+
+    def reset_rows(self) -> None:
+        self._last_hidden.clear()
+        self._request_seeds.clear()
+        self._uid_requests.clear()
+
+    def clear(self) -> None:
+        self.reset_rows()
+
+    def context_length(self, uid: Any) -> int:
+        return 1 if uid in self._last_hidden else 0
+
+    def extend_context(self, state: Any, captured: Sequence[mx.array]) -> None:
+        self.seed(state.uid, captured)
+
+    # predraft needs the rows' acceptance before the cache is trimmed; the engine drafts after commit instead.
+    def predraft(self, *args: Any, **kwargs: Any) -> bool:
+        return False
+
+    def predraft_batch(self, *args: Any, **kwargs: Any) -> bool:
+        return False
+
+    def adopt_predraft(self, state: Any, count: int) -> None:
+        raise RuntimeError("Glimmer Tether does not predraft")
+
+    def adopt_predraft_batch(self, states: Any, counts: Any) -> None:
+        raise RuntimeError("Glimmer Tether does not predraft")
+
+    def discard_predraft(self) -> None:
+        return None
+
+    # drafting
+    def _cache_row(self, gen_batch: Any, uid: Any, n_rows: int, job_idx: int) -> int:
+        if n_rows <= 1:
+            return 0
+        uids = list(getattr(gen_batch, "uids", ()) or ())
+        if uid in uids and uids.index(uid) < n_rows:
+            return uids.index(uid)
+        return min(job_idx, n_rows - 1)
+
+    def draft_row(self, gen_batch: Any, uid: Any, anchor_hidden: mx.array, bonus_id: mx.array, k_blk: int, job_idx: int = 0):
+        caches = gen_batch.prompt_cache
+        first = getattr(caches[self.kv_layer_ids[0]], "kv_cache", caches[self.kv_layer_ids[0]])
+        offset = first.offset
+        n_rows = int(offset.shape[0]) if isinstance(offset, mx.array) else 1
+        row = self._cache_row(gen_batch, uid, n_rows, job_idx)
+        dt = self.model.dtype
+        kv_pairs, length = [], 0
+        for l_idx in self.kv_layer_ids:
+            keys, values, length = read_target_kv(caches[l_idx], row, self.kv_window, self.kv_sink, dt)
+            kv_pairs.append((keys, values))
+        anchor_pos = mx.array([max(0, length - 1)], dtype=mx.int32)
+        hidden = self.final_norm(anchor_hidden.reshape(1, -1))
+        return tether_draft(
+            self.model,
+            embed_tokens=self.language_model.model.embed_tokens,
+            lm_head=self.language_model.lm_head,
+            anchor_hidden=hidden,
+            bonus_id=bonus_id.reshape(1).astype(mx.int32),
+            kv_pairs=kv_pairs,
+            anchor_pos=anchor_pos,
+            k_blk=k_blk,
+        )[0]
+
+    def draft(self, jobs: Sequence[tuple]) -> None:
+        """Draft each job's next block. A job is `(gen_batch, state, captured, committed, prev_buf)`."""
+        vocab = int(self.language_model.lm_head.weight.shape[0]) if hasattr(self.language_model.lm_head, "weight") else int(self.model.config.vocab_size)
+        for job_idx, (gen_batch, state, captured, committed, _prev) in enumerate(jobs):
+            if captured:
+                self.seed(state.uid, captured)
+            anchor_hidden = self._last_hidden.get(state.uid)
+            if anchor_hidden is None:
+                raise RuntimeError(f"Glimmer Tether has no hidden for uid={state.uid!r}")
+            k_blk = self._proposal_count(state)
+            tokens = self.draft_row(gen_batch, state.uid, anchor_hidden, committed.reshape(-1)[-1:], k_blk, job_idx)
+            state.drafts = tokens.reshape(-1)
+            state.draft_lps = []
+            if gen_batch is not None and not bg._is_greedy(gen_batch):
+                # Deterministic proposer: q puts all its mass on the drafted token.
+                ids = state.drafts.astype(mx.int32)[:, None]
+                state.draft_accept_lps = bg.SparseDraftQ(ids, mx.zeros(ids.shape, dtype=mx.float32), vocab)
+            else:
+                state.draft_accept_lps = []
+            state.block_drafts = state.drafts
+            mx.async_eval(state.drafts)
+
+
+def load_glimmer_tether_drafter(path: str, target_model: Any, *, block_size: int | None = None,
+                                verify_mode: str | None = None, window_size: int | None = None,
+                                quant_enabled: bool = False, quant_bits: int = 4,
+                                quant_group_size: int = 64) -> GlimmerTetherDrafter:
+    from . import quantize_drafter, resolve_verify_mode
+
+    language_model = getattr(target_model, "language_model", target_model)
+    target_dtype = getattr(getattr(language_model.model.embed_tokens, "scales", None), "dtype", None) or mx.bfloat16
+    model = load_glimmer_tether_model(path, dtype=target_dtype if mx.issubdtype(target_dtype, mx.floating) else mx.bfloat16)
+    if quant_enabled:
+        n = quantize_drafter(model, bits=quant_bits, group_size=quant_group_size)
+        logger.info("Glimmer Tether quantized: %d linear layers at %d bits", n, quant_bits)
+    cfg = model.config
+    max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
+    limit = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
+    if max_rows:
+        limit = min(limit, int(max_rows))
+    block = min(int(block_size or cfg.default_block_size + 1), cfg.max_block_size + 1, limit)
+    if block <= 1:
+        raise ValueError("Tether block must cover the anchor and one proposal")
+    drafter = GlimmerTetherDrafter(model, language_model, block_size=block, source_path=path,
+                                   adaptive=resolve_verify_mode(verify_mode), window_size=window_size)
+    logger.info("Glimmer Tether loaded: path=%s block=%d kv_layers=%s window=%d sink=%d",
+                path, block, drafter.kv_layer_ids, drafter.kv_window, drafter.kv_sink)
+    return drafter

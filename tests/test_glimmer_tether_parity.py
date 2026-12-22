@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Parity of the MLX Glimmer Tether against Myron's torch model (fp32).
+
+Myron writes a random checkpoint and its draft outputs; the MLX runtime loads the
+checkpoint, reads the same synthetic target K/V through a real KV cache and must
+match. Needs Myron with torch: OMLX_MYRON_PYTHON and OMLX_MYRON_SRC.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+
+from omlx.speculative.dflash.glimmer_tether import (
+    is_glimmer_tether_config,
+    load_glimmer_tether_model,
+    read_target_kv,
+    tether_draft,
+)
+
+MYRON_PY = os.environ.get("OMLX_MYRON_PYTHON")
+MYRON_SRC = os.environ.get("OMLX_MYRON_SRC")
+pytestmark = pytest.mark.skipif(
+    not (MYRON_PY and MYRON_SRC and Path(MYRON_PY).exists()),
+    reason="needs OMLX_MYRON_PYTHON and OMLX_MYRON_SRC (Myron with torch)",
+)
+
+RESULTS = {}
+
+
+@pytest.fixture(autouse=True)
+def _cpu():
+    # Metal's float32 matmul is not IEEE float32 (about 1e-3 relative), so the
+    # tight comparison runs on the CPU device.
+    with mx.stream(mx.cpu):
+        yield
+
+
+def _reference(tmp_path_factory, case):
+    out = tmp_path_factory.mktemp(f"tether-{case}")
+    script = Path(__file__).with_name("glimmer_tether_reference.py")
+    env = {**os.environ, "PYTHONPATH": MYRON_SRC}
+    subprocess.run([MYRON_PY, str(script), str(out), case], check=True, env=env)
+    return out, dict(np.load(out / "ref.npz"))
+
+
+@pytest.fixture(scope="module", params=["nope", "mixed"])
+def reference(request, tmp_path_factory):
+    return request.param, *_reference(tmp_path_factory, request.param)
+
+
+def _kv_cache(k, v):
+    from mlx_lm.models.cache import KVCache
+
+    cache = KVCache()
+    cache.update_and_fetch(mx.array(k), mx.array(v))
+    return cache
+
+
+def _target(ref):
+    embed = nn.Embedding(*ref["embed"].shape)
+    embed.weight = mx.array(ref["embed"])
+    head = nn.Linear(ref["head"].shape[1], ref["head"].shape[0], bias=False)
+    head.weight = mx.array(ref["head"])
+    return embed, head
+
+
+@pytest.mark.parametrize("ctx", ["long", "short"])
+def test_draft_matches_myron(reference, ctx):
+    case, out, ref = reference
+    import json
+
+    assert is_glimmer_tether_config(json.loads((out / "ckpt" / "config.json").read_text()))
+    model = load_glimmer_tether_model(out / "ckpt", dtype=mx.float32)
+    embed, head = _target(ref)
+    cfg = model.config
+    window = cfg.kv_window_size
+    sink = min(cfg.kv_sink_tokens, window - 1)
+    kv_pairs = []
+    length = 0
+    for i in range(len(cfg.target_kv_layer_ids)):
+        cache = _kv_cache(ref[f"{ctx}.k"][i], ref[f"{ctx}.v"][i])
+        keys, values, length = read_target_kv(cache, 0, window, sink, mx.float32)
+        kv_pairs.append((keys, values))
+    k_blk = cfg.default_block_size
+    tokens, u, base, logits, scores, cand_ids = tether_draft(
+        model,
+        embed_tokens=embed,
+        lm_head=head,
+        anchor_hidden=mx.array(ref[f"{ctx}.anchor_hidden"]),
+        bonus_id=mx.array(ref[f"{ctx}.bonus"]).astype(mx.int32),
+        kv_pairs=kv_pairs,
+        anchor_pos=mx.array([length - 1], dtype=mx.int32),
+        k_blk=k_blk,
+        return_scores=True,
+    )
+    def rel(a, b):
+        return float(np.abs(np.array(a) - b).max() / np.abs(b).max())
+
+    diff = {
+        "u_rel": rel(u, ref[f"{ctx}.u"]),
+        "base_hidden_rel": rel(base, ref[f"{ctx}.base"]),
+        "logits_abs": float(np.abs(np.array(logits) - ref[f"{ctx}.logits"]).max()),
+        "logits_absmax": float(np.abs(ref[f"{ctx}.logits"]).max()),
+    }
+    # Candidate sets come from top-k; compare scores per candidate id.
+    score_diff = 0.0
+    for s in range(k_blk):
+        mine = dict(zip(np.array(cand_ids[s])[0].tolist(), np.array(scores[s])[0].tolist()))
+        theirs = dict(zip(ref[f"{ctx}.cand_ids"][0, s].tolist(), ref[f"{ctx}.scores"][0, s].tolist()))
+        assert set(mine) == set(theirs), f"slot {s} candidate sets differ"
+        score_diff = max(score_diff, max(abs(mine[t] - theirs[t]) for t in mine))
+    diff["draft_scores"] = score_diff
+    ours, theirs = np.array(tokens)[0], ref[f"{ctx}.tokens"][0]
+    diff["argmax_agree"] = f"{int((ours == theirs).sum())}/{len(theirs)}"
+    print(f"[{case}/{ctx}] {diff}", file=sys.stderr)
+    RESULTS[(case, ctx)] = diff
+    assert diff["u_rel"] < 1e-5 and diff["base_hidden_rel"] < 1e-5
+    assert diff["logits_abs"] < 1e-4 and diff["draft_scores"] < 1e-4
+    assert (ours == theirs).all()
+
+
+def test_quantized_cache_window_matches_dense(reference):
+    _case, _out, ref = reference
+    from omlx.affine4 import Affine8KVCache
+
+    k, v = mx.array(ref["long.k"][0]), mx.array(ref["long.v"][0])
+    dense = _kv_cache(ref["long.k"][0], ref["long.v"][0])
+    quant = Affine8KVCache()
+    quant.update_and_fetch(k, v)
+    dk, dv, dl = read_target_kv(dense, 0, 128, 8, mx.float32)
+    qk, qv, ql = read_target_kv(quant, 0, 128, 8, mx.float32)
+    assert dl == ql == 300 and dk.shape == qk.shape == (1, 2, 128, 128)
+    rel = float(mx.abs(qk - dk).max() / mx.abs(dk).max())
+    assert rel < 0.02, rel
+    assert float(mx.abs(qv - dv).max() / mx.abs(dv).max()) < 0.02
+
+
+def test_quantized_head_feedback_matches_dense_fallback(reference):
+    _case, out, ref = reference
+    model = load_glimmer_tether_model(out / "ckpt", dtype=mx.float32)
+    embed, head = _target(ref)
+    qhead = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
+
+    class Wrapped(nn.Module):  # hides the QuantizedLinear so the generic path runs
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def __call__(self, x):
+            return self.inner(x)
+
+    kv = [
+        read_target_kv(_kv_cache(ref["short.k"][i], ref["short.v"][i]), 0, 128, 8, mx.float32)[:2]
+        for i in range(len(model.config.target_kv_layer_ids))
+    ]
+    args = dict(
+        embed_tokens=embed,
+        anchor_hidden=mx.array(ref["short.anchor_hidden"]),
+        bonus_id=mx.array(ref["short.bonus"]).astype(mx.int32),
+        kv_pairs=kv,
+        anchor_pos=mx.array([59], dtype=mx.int32),
+        k_blk=8,
+        return_scores=True,
+    )
+    fast = tether_draft(model, lm_head=qhead, **args)
+    slow = tether_draft(model, lm_head=Wrapped(qhead), **args)
+    assert (np.array(fast[0]) == np.array(slow[0])).all()
+    for a, b in zip(fast[4], slow[4]):
+        assert float(mx.abs(a - b).max()) < 1e-2
