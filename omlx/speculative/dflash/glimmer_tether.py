@@ -310,6 +310,9 @@ class TetherLayer(nn.Module):
 
     def __call__(self, h, keys, values, cos_sin, mask=None):
         h = h + self.ctx_attn(h, keys, values, cos_sin, mask)
+        return self._block_and_mlp(h)
+
+    def _block_and_mlp(self, h):
         normed = self.blk_attn.pre_norm(h)
         if "attention_conv" in self:
             x, dyn = self.attention_conv.prepare(normed)
@@ -323,6 +326,21 @@ class TetherLayer(nn.Module):
         else:
             h = h + self.mlp.forward_prenormed(normed)
         return h
+
+
+def _cross_query(attn: TargetKvCrossAttention, h: mx.array, cos_sin) -> mx.array:
+    batch, k_len, _ = h.shape
+    q = attn.q_proj(attn.pre_norm(h)).reshape(batch, k_len, attn.num_q_heads, attn.head_dim)
+    q = attn.q_norm(q).transpose(0, 2, 1, 3)
+    return q if cos_sin is None else _apply_partial_neox_rope(q, *cos_sin)
+
+
+def _layer_rest(layer: TetherLayer, h: mx.array, attended: mx.array) -> mx.array:
+    attn = layer.ctx_attn
+    batch, k_len, _ = h.shape
+    out = attended.transpose(0, 2, 1, 3).reshape(batch, k_len, -1)
+    h = h + attn.o_proj(out) * mx.tanh(attn.gate).astype(h.dtype)
+    return layer._block_and_mlp(h)
 
 
 class GlimmerTetherModel(nn.Module):
@@ -344,6 +362,8 @@ class GlimmerTetherModel(nn.Module):
         self.out_proj = nn.Linear(d, cfg.hidden_size, bias=False)
         self.pre_head_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.token_feedback = TokenFeedbackCell(cfg)
+        # Not a module child: compiled functions stay out of the parameter tree.
+        object.__setattr__(self, "_compiled", {})
         self._inv_freq = 1.0 / (
             cfg.rope_theta ** (mx.arange(0, cfg.rotary_dim, 2, dtype=mx.float32) / cfg.rotary_dim)
         )
@@ -358,6 +378,49 @@ class GlimmerTetherModel(nn.Module):
         freqs = pos[..., None] * self._inv_freq
         emb = mx.concatenate([freqs, freqs], axis=-1)
         return mx.cos(emb).astype(dtype)[:, None], mx.sin(emb).astype(dtype)[:, None]
+
+    def _fn(self, name: str, build):
+        fn = self._compiled.get(name)
+        if fn is None:
+            fn = self._compiled[name] = mx.compile(build())
+        return fn
+
+    def _encode(self, bonus_emb, anchor_hidden, k_blk):
+        dt = self.dtype
+        hc_val, hc_ctx = mx.split(self.hc_proj(self.hc_norm(anchor_hidden.astype(dt))), 2, axis=-1)
+        b_feat = self.tok_in_proj(self.enorm(bonus_emb.astype(dt)))
+        return (
+            hc_val[:, None] * self.slot_hc_gate[:k_blk]
+            + nn.silu(hc_ctx[:, None] + self.slot_ctx_bias[:k_blk]) * self.slot_ctx_scale[:k_blk]
+            + b_feat[:, None] * self.slot_bonus_gate[:k_blk]
+            + self.slot_embeddings[:k_blk]
+        )
+
+    def forward_features_fast(self, bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks=None):
+        """`forward_features` with the element-wise chains compiled into few kernels.
+
+        Each layer runs as: compiled query projection, the context attention, then
+        one compiled residual + block attention + MLP (with their convolutions).
+        The window length only reaches the attention, so the compiled parts keep
+        one trace per block size.
+        """
+        dt = self.dtype
+        h = self._fn(f"encode{k_blk}", lambda: lambda e, a: self._encode(e, a, k_blk))(bonus_emb, anchor_hidden)
+        cos_sin = self.rope_cos_sin(anchor_pos, k_blk, dt)
+        for i, layer in enumerate(self.layers):
+            attn = layer.ctx_attn
+            if attn.nope:
+                q = self._fn(f"q{i}", lambda attn=attn: lambda x: _cross_query(attn, x, None))(h)
+            else:
+                q = self._fn(f"qr{i}", lambda attn=attn: lambda x, c, s: _cross_query(attn, x, (c, s)))(h, *cos_sin)
+            keys, values = kv_pairs[i]
+            out = mx.fast.scaled_dot_product_attention(
+                q, keys.astype(q.dtype), values.astype(q.dtype), scale=attn.scale,
+                mask=None if masks is None else masks[i],
+            )
+            h = self._fn(f"rest{i}", lambda layer=layer: lambda x, o: _layer_rest(layer, x, o))(h, out)
+        tail = self._fn("tail", lambda: lambda x: self.pre_head_norm(self.out_proj(self.final_norm(x))))
+        return h, tail(h)
 
     def forward_features(self, bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks=None):
         """`bonus_emb, anchor_hidden: [B, H]` -> `(u_slots [B, K, d], base_hidden [B, K, H])`."""
@@ -538,7 +601,7 @@ def tether_draft(
     """
     cfg = model.config
     bonus_emb = embed_tokens(bonus_id)
-    u_slots, base_hidden = model.forward_features(bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks)
+    u_slots, base_hidden = model.forward_features_fast(bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks)
     base_logits = lm_head(base_hidden)  # [B, K, V]
     k_cand = min(cfg.shortlist_k, int(base_logits.shape[-1]))
     fb = model.token_feedback
@@ -562,6 +625,7 @@ def tether_draft(
             return (rows @ delta[:, :, None]).squeeze(-1).astype(mx.float32)
         return mx.take_along_axis(lm_head(delta), ids, axis=-1).astype(mx.float32)
 
+    step = model._fn("fb_step", lambda: lambda u, e, s: fb.step(u, model.enorm(e.astype(u.dtype)), s))
     batch = int(bonus_id.shape[0])
     chosen, scores_out, ids_out = [], [], []
     state = mx.zeros((batch, fb.eff_dim), dtype=u_slots.dtype)
@@ -570,7 +634,7 @@ def tether_draft(
         u_feat = fb.project_u(u_slots)
         prev_emb = bonus_emb
         for s in range(k_blk):
-            delta, state = fb.step(u_feat[:, s], model.enorm(prev_emb.astype(u_slots.dtype)), state)
+            delta, state = step(u_feat[:, s], prev_emb, state)
             scores = top_vals[:, s] + delta_scores(delta, top_ids[:, s])
             nxt = mx.take_along_axis(top_ids[:, s], mx.argmax(scores, axis=-1, keepdims=True), axis=-1)[:, 0]
             chosen.append(nxt)
@@ -585,7 +649,7 @@ def tether_draft(
             top_ids, top_vals = candidates(base_logits[:, 1:])
             u_feat = fb.project_u(u_slots[:, 1:])
             for s in range(k_blk - 1):
-                delta, state = fb.step(u_feat[:, s], model.enorm(embed_tokens(chosen[-1]).astype(u_slots.dtype)), state)
+                delta, state = step(u_feat[:, s], embed_tokens(chosen[-1]), state)
                 scores = top_vals[:, s] + delta_scores(delta, top_ids[:, s])
                 nxt = mx.take_along_axis(top_ids[:, s], mx.argmax(scores, axis=-1, keepdims=True), axis=-1)[:, 0]
                 chosen.append(nxt)
