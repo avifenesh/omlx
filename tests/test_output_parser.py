@@ -1773,6 +1773,16 @@ class TestMuseGlimmerOutputParserSession:
         assert factory is not None
         assert factory.kind == "muse_glimmer"
 
+    @pytest.mark.parametrize("model_type", ["muse_glimmer_text", "muse_spark_text"])
+    def test_text_only_port_uses_channel_parser(self, model_type):
+        # mlx-lm's text-only Glimmer merges text_config into its args, so the
+        # batched engine reports the text tower's type under a served alias.
+        factory = detect_output_parser(
+            "glimmer15", InklingTokenizer({}), {"model_type": model_type}
+        )
+        assert factory is not None
+        assert factory.kind == "muse_glimmer"
+
     def test_non_muse_model_not_claimed(self):
         tokenizer = InklingTokenizer({})
         factory = detect_output_parser(

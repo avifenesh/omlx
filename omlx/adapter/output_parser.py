@@ -855,13 +855,23 @@ def _is_inkling_model(
     return "inkling" in model_name.lower()
 
 
+_MUSE_CHANNEL_MODEL_TYPES = (
+    "muse_glimmer",
+    "muse_glimmer_text",
+    "muse_spark",
+    "muse_spark_text",
+)
+
+
 def _is_muse_glimmer_model(
     model_name: str,
     model_config: dict[str, Any] | None = None,
 ) -> bool:
-    # Muse Spark speaks the same channel protocol as Muse Glimmer.
+    # Muse Spark speaks the same channel protocol as Muse Glimmer. mlx-lm's
+    # text-only port merges text_config into its args, so the scheduler sees
+    # the text tower's type (muse_glimmer_text).
     model_type = model_config.get("model_type") if model_config else None
-    if model_type in ("muse_glimmer", "muse_spark"):
+    if model_type in _MUSE_CHANNEL_MODEL_TYPES:
         return True
     lowered = model_name.lower()
     return "muse" in lowered and ("glimmer" in lowered or "spark" in lowered)
