@@ -235,3 +235,26 @@ def test_predraft_matches_draft_after_commit(reference, ctx):
         a = model.forward_features(embed(anchor_tok), h, masked, anchor_pos, 8, masks)[1]
         b = model.forward_features(embed(anchor_tok), h, exact, anchor_pos, 8)[1]
         assert float(mx.abs(a - b).max()) < 1e-4
+
+
+def test_fused_pick_matches_quantized_matmul():
+    """The one-kernel candidate pick equals gather + quantized_matmul + argmax (GPU only)."""
+    from omlx.speculative.dflash.glimmer_tether import fused_pick
+
+    if not mx.metal.is_available():
+        pytest.skip("needs Metal")
+    with mx.stream(mx.gpu):
+        mx.random.seed(5)
+        hidden, vocab = 6656, 2048
+        for bits in (4, 8):
+            head = nn.QuantizedLinear.from_linear(nn.Linear(hidden, vocab, bias=False), group_size=64, bits=bits)
+            delta = (mx.random.normal((hidden,)) * 0.1).astype(mx.bfloat16)
+            ids = mx.random.permutation(vocab)[:64].astype(mx.uint32)
+            base = mx.random.normal((64,))
+            token, scores = fused_pick(head, delta, ids, base)
+            ref = mx.quantized_matmul(
+                delta[None, None, :], head.weight[ids], head.scales[ids], head.biases[ids],
+                transpose=True, group_size=64, bits=bits,
+            ).reshape(-1).astype(mx.float32) + base
+            assert float(mx.abs(scores - ref).max()) < 2e-2 * max(1.0, float(mx.abs(ref).max()))
+            assert int(token.item()) == int(ids[mx.argmax(scores)].item())
