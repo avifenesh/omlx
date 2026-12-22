@@ -399,37 +399,66 @@ def load_glimmer_tether_model(path: str | Path, dtype: mx.Dtype | None = mx.bflo
 # --- target access --------------------------------------------------------
 
 
-def _row_window(cache: Any, row: int, window: int, sink: int) -> tuple[Any, Any, list[tuple[int, int]], int]:
-    """Physical column spans of `row` the Tether attends, and its logical length.
+_LPAD_MEMO: dict[tuple[int, int], int] = {}
 
-    Training attends positions `<= anchor` restricted to the first `sink` tokens
-    plus the newest `window - sink` (all of them while the context fits the window).
+
+def _row_extent(inner: Any, row: int) -> tuple[int, int]:
+    """Physical `(start, end)` columns of a row's tokens, from host bookkeeping only.
+
+    A batch cache's per-row offsets live on the device; reading them would wait
+    for every queued kernel. The written end is a host int and the row's left
+    padding is fixed until the batch changes, so it is read once per padding array.
     """
+    offset = inner.offset
+    if isinstance(offset, int):
+        return 0, offset
+    row_ends = getattr(inner, "_row_ends", None)
+    if row_ends is not None:
+        end = int(row_ends[row])
+    elif isinstance(getattr(inner, "_phys_end", None), int):
+        end = int(inner._phys_end)
+    else:
+        end = int(inner._idx)
+    pads = getattr(inner, "left_padding", None)
+    if pads is None:
+        return 0, end
+    key = (id(pads), row)
+    lpad = _LPAD_MEMO.get(key)
+    if lpad is None:
+        if len(_LPAD_MEMO) > 4096:
+            _LPAD_MEMO.clear()
+        lpad = _LPAD_MEMO[key] = int(pads[row].item())
+    return lpad, end
+
+
+def _raw_kv(cache: Any):
     inner = getattr(cache, "kv_cache", cache)
     raw_k = getattr(inner, "_keys", None)
     raw_v = getattr(inner, "_values", None)
     if raw_k is None or raw_v is None:
         raw_k, raw_v = inner.keys, inner.values
-    offset = inner.offset
-    length = int(offset) if isinstance(offset, int) else int(offset[row].item())
-    if isinstance(offset, int):
-        phys_end = offset
-    else:
-        row_ends = getattr(inner, "_row_ends", None)
-        if row_ends is not None:
-            phys_end = int(row_ends[row])
-        elif isinstance(getattr(inner, "_phys_end", None), int):
-            phys_end = int(inner._phys_end)
-        else:
-            phys_end = int(inner._idx)
-    lpad = phys_end - length
-    if length <= window:
-        spans = [(lpad, phys_end)]
-    elif sink > 0:
-        spans = [(lpad, lpad + sink), (phys_end - (window - sink), phys_end)]
-    else:
-        spans = [(phys_end - window, phys_end)]
-    return inner, (raw_k, raw_v), spans, length
+    return inner, raw_k, raw_v
+
+
+def window_spans(start: int, end: int, anchors: int, window: int, sink: int) -> list[tuple[int, int]]:
+    """Physical columns that cover the attended window of every anchor in the last `anchors` positions.
+
+    Training attends positions `<= anchor` among the first `sink` and the newest
+    `window - sink` (all of them while the context fits the window).
+    """
+    local = window - sink if sink > 0 else window
+    lo = max(start, end - anchors - local + 1)
+    if sink <= 0:
+        return [(lo, end)]
+    if lo > start + sink:
+        return [(start, start + sink), (lo, end)]
+    return [(start, end)]
+
+
+def _row_window(cache: Any, row: int, window: int, sink: int):
+    inner, raw_k, raw_v = _raw_kv(cache)
+    start, end = _row_extent(inner, row)
+    return inner, (raw_k, raw_v), window_spans(start, end, 1, window, sink), end - start
 
 
 def _slice_tokens(state: Any, row: int, spans: list[tuple[int, int]]):
@@ -444,6 +473,16 @@ def _slice_tokens(state: Any, row: int, spans: list[tuple[int, int]]):
     return type(state)(*fields)
 
 
+def _gather_kv(inner, raw_k, raw_v, row, spans, dtype):
+    keys, values = _slice_tokens(raw_k, row, spans), _slice_tokens(raw_v, row, spans)
+    if not isinstance(keys, mx.array):
+        if getattr(inner, "key_codec", None) is None:
+            inner.rebuild_codecs(*inner.state)
+        keys = inner.key_codec.dequantize(keys)
+        values = inner.value_codec.dequantize(values)
+    return keys.astype(dtype), values.astype(dtype)
+
+
 def read_target_kv(cache: Any, row: int, window: int, sink: int, dtype) -> tuple[mx.array, mx.array, int]:
     """Return the attended `(K, V)` of one row `[1, H_kv, n, D]` and its logical length.
 
@@ -451,13 +490,26 @@ def read_target_kv(cache: Any, row: int, window: int, sink: int, dtype) -> tuple
     (affine, TurboQuant) dequantize only the window.
     """
     inner, (raw_k, raw_v), spans, length = _row_window(cache, row, window, sink)
-    keys, values = _slice_tokens(raw_k, row, spans), _slice_tokens(raw_v, row, spans)
-    if not isinstance(keys, mx.array):
-        if getattr(inner, "key_codec", None) is None:
-            inner.rebuild_codecs(*inner.state)
-        keys = inner.key_codec.dequantize(keys)
-        values = inner.value_codec.dequantize(values)
-    return keys.astype(dtype), values.astype(dtype), length
+    keys, values = _gather_kv(inner, raw_k, raw_v, row, spans, dtype)
+    return keys, values, length
+
+
+def read_target_kv_for_anchor(cache: Any, row: int, window: int, sink: int, anchors: int, anchor_pos: mx.array, dtype):
+    """K/V and a mask for an anchor known only on the device, among the newest `anchors` positions.
+
+    Returns `(K, V, mask [1, 1, 1, n])`; the mask keeps exactly the window of `anchor_pos`.
+    """
+    inner, raw_k, raw_v = _raw_kv(cache)
+    start, end = _row_extent(inner, row)
+    spans = window_spans(start, end, anchors, window, sink)
+    keys, values = _gather_kv(inner, raw_k, raw_v, row, spans, dtype)
+    pos = mx.concatenate([mx.arange(a - start, b - start, dtype=mx.int32) for a, b in spans])
+    local = window - sink if sink > 0 else window
+    anc = anchor_pos.reshape(1, 1).astype(mx.int32)
+    keep = (pos[None] <= anc) & (pos[None] > anc - local)
+    if sink > 0:
+        keep = keep | ((pos[None] < sink) & (pos[None] <= anc))
+    return keys, values, keep.reshape(1, 1, 1, -1)
 
 
 def _affine_head(lm_head: Any):
@@ -584,6 +636,10 @@ class GlimmerTetherDrafter:
         self._last_hidden: dict[Any, mx.array] = {}
         self._request_seeds: dict[str, mx.array] = {}
         self._uid_requests: dict[Any, str] = {}
+        self._state_batch: dict[Any, Any] = {}
+        self._predraft: tuple | None = None
+        lm_head = target_language_model.lm_head
+        self._vocab = int(lm_head.weight.shape[0]) if hasattr(lm_head, "weight") else int(cfg.vocab_size)
 
     @property
     def window(self) -> int:
@@ -639,13 +695,17 @@ class GlimmerTetherDrafter:
             self.scope_uids = prev
 
     def release(self, uids: Iterable[Any]) -> None:
+        self._predraft = None
         for uid in uids:
             self._last_hidden.pop(uid, None)
+            self._state_batch.pop(uid, None)
             req = self._uid_requests.pop(uid, None)
             if req is not None:
                 self._request_seeds.pop(req, None)
 
     def reset_rows(self) -> None:
+        self._predraft = None
+        self._state_batch.clear()
         self._last_hidden.clear()
         self._request_seeds.clear()
         self._uid_requests.clear()
@@ -659,21 +719,56 @@ class GlimmerTetherDrafter:
     def extend_context(self, state: Any, captured: Sequence[mx.array]) -> None:
         self.seed(state.uid, captured)
 
-    # predraft needs the rows' acceptance before the cache is trimmed; the engine drafts after commit instead.
-    def predraft(self, *args: Any, **kwargs: Any) -> bool:
-        return False
+    # predraft: the block is drafted behind the verify, before the host reads how many rows commit.
+    def predraft(self, gen_batch: Any, state: Any, captured: Sequence[mx.array], count: mx.array, anchor: mx.array) -> bool:
+        return self.predraft_batch([(gen_batch, state, captured, count, anchor)])
 
-    def predraft_batch(self, *args: Any, **kwargs: Any) -> bool:
-        return False
+    def predraft_batch(self, items: Sequence[tuple]) -> bool:
+        self._predraft = None
+        if len(items) != 1:
+            return False
+        gen_batch, state, captured, count, anchor = items[0]
+        self._state_batch[state.uid] = gen_batch
+        if not captured:
+            return False
+        rows = captured[-1]  # (1, k + 1, H): every verify row
+        n_rows = int(rows.shape[1])
+        caches = gen_batch.prompt_cache
+        first = getattr(caches[self.kv_layer_ids[0]], "kv_cache", caches[self.kv_layer_ids[0]])
+        n_batch = int(first.offset.shape[0]) if isinstance(first.offset, mx.array) else 1
+        row = self._cache_row(gen_batch, state.uid, n_batch, 0)
+        start, end = _row_extent(first, row)
+        count = count.reshape(1).astype(mx.int32)
+        # The cache holds every verify row; the anchor is the last committed one.
+        anchor_pos = (end - start - n_rows - 1) + count
+        hidden = mx.take(rows[0], count - 1, axis=0)  # (1, H)
+        dt = self.model.dtype
+        kv_pairs, masks = [], []
+        for l_idx in self.kv_layer_ids:
+            keys, values, keep = read_target_kv_for_anchor(
+                caches[l_idx], row, self.kv_window, self.kv_sink, n_rows, anchor_pos, dt
+            )
+            kv_pairs.append((keys, values))
+            masks.append(keep)
+        k_blk = self._proposal_count(state)
+        tokens = self._draft(hidden, anchor.reshape(1).astype(mx.int32), kv_pairs, anchor_pos, k_blk, masks)
+        mx.async_eval(tokens)
+        self._predraft = (state.uid, tokens, hidden)
+        return True
 
     def adopt_predraft(self, state: Any, count: int) -> None:
-        raise RuntimeError("Glimmer Tether does not predraft")
+        self.adopt_predraft_batch([state], [count])
 
-    def adopt_predraft_batch(self, states: Any, counts: Any) -> None:
-        raise RuntimeError("Glimmer Tether does not predraft")
+    def adopt_predraft_batch(self, states: Sequence[Any], counts: Sequence[int]) -> None:
+        pre, self._predraft = self._predraft, None
+        if pre is None or len(states) != 1 or pre[0] != states[0].uid:
+            raise RuntimeError("Glimmer Tether predraft does not match the drafting row")
+        state = states[0]
+        self._last_hidden[state.uid] = pre[2]
+        self._commit(state, pre[1])
 
     def discard_predraft(self) -> None:
-        return None
+        self._predraft = None
 
     # drafting
     def _cache_row(self, gen_batch: Any, uid: Any, n_rows: int, job_idx: int) -> int:
@@ -696,22 +791,40 @@ class GlimmerTetherDrafter:
             keys, values, length = read_target_kv(caches[l_idx], row, self.kv_window, self.kv_sink, dt)
             kv_pairs.append((keys, values))
         anchor_pos = mx.array([max(0, length - 1)], dtype=mx.int32)
-        hidden = self.final_norm(anchor_hidden.reshape(1, -1))
+        return self._draft(anchor_hidden, bonus_id.reshape(1).astype(mx.int32), kv_pairs, anchor_pos, k_blk)
+
+    def _draft(self, anchor_hidden, bonus_id, kv_pairs, anchor_pos, k_blk, masks=None) -> mx.array:
         return tether_draft(
             self.model,
             embed_tokens=self.language_model.model.embed_tokens,
             lm_head=self.language_model.lm_head,
-            anchor_hidden=hidden,
-            bonus_id=bonus_id.reshape(1).astype(mx.int32),
+            anchor_hidden=self.final_norm(anchor_hidden.reshape(1, -1)),
+            bonus_id=bonus_id,
             kv_pairs=kv_pairs,
             anchor_pos=anchor_pos,
             k_blk=k_blk,
+            masks=masks,
         )[0]
+
+    def _commit(self, state: Any, tokens: mx.array) -> None:
+        state.drafts = tokens.reshape(-1)
+        state.draft_lps = []
+        if self._sampled(state):
+            # Deterministic proposer: q puts all its mass on the drafted token.
+            ids = state.drafts.astype(mx.int32)[:, None]
+            state.draft_accept_lps = bg.SparseDraftQ(ids, mx.zeros(ids.shape, dtype=mx.float32), self._vocab)
+        else:
+            state.draft_accept_lps = []
+        state.block_drafts = state.drafts
+
+    def _sampled(self, state: Any) -> bool:
+        gen_batch = self._state_batch.get(state.uid)
+        return gen_batch is not None and not bg._is_greedy(gen_batch)
 
     def draft(self, jobs: Sequence[tuple]) -> None:
         """Draft each job's next block. A job is `(gen_batch, state, captured, committed, prev_buf)`."""
-        vocab = int(self.language_model.lm_head.weight.shape[0]) if hasattr(self.language_model.lm_head, "weight") else int(self.model.config.vocab_size)
         for job_idx, (gen_batch, state, captured, committed, _prev) in enumerate(jobs):
+            self._state_batch[state.uid] = gen_batch
             if captured:
                 self.seed(state.uid, captured)
             anchor_hidden = self._last_hidden.get(state.uid)
@@ -719,15 +832,7 @@ class GlimmerTetherDrafter:
                 raise RuntimeError(f"Glimmer Tether has no hidden for uid={state.uid!r}")
             k_blk = self._proposal_count(state)
             tokens = self.draft_row(gen_batch, state.uid, anchor_hidden, committed.reshape(-1)[-1:], k_blk, job_idx)
-            state.drafts = tokens.reshape(-1)
-            state.draft_lps = []
-            if gen_batch is not None and not bg._is_greedy(gen_batch):
-                # Deterministic proposer: q puts all its mass on the drafted token.
-                ids = state.drafts.astype(mx.int32)[:, None]
-                state.draft_accept_lps = bg.SparseDraftQ(ids, mx.zeros(ids.shape, dtype=mx.float32), vocab)
-            else:
-                state.draft_accept_lps = []
-            state.block_drafts = state.drafts
+            self._commit(state, tokens)
             mx.async_eval(state.drafts)
 
 

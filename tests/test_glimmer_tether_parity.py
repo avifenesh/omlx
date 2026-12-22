@@ -17,9 +17,11 @@ import numpy as np
 import pytest
 
 from omlx.speculative.dflash.glimmer_tether import (
+    GlimmerTetherDrafter,
     is_glimmer_tether_config,
     load_glimmer_tether_model,
     read_target_kv,
+    read_target_kv_for_anchor,
     tether_draft,
 )
 
@@ -173,3 +175,63 @@ def test_quantized_head_feedback_matches_dense_fallback(reference):
     assert (np.array(fast[0]) == np.array(slow[0])).all()
     for a, b in zip(fast[4], slow[4]):
         assert float(mx.abs(a - b).max()) < 1e-2
+
+
+@pytest.mark.parametrize("ctx", [60, 300])
+def test_predraft_matches_draft_after_commit(reference, ctx):
+    """A block drafted before the host knows the commit count equals the one drafted after it."""
+    from types import SimpleNamespace
+
+    _case, out, ref = reference
+    model = load_glimmer_tether_model(out / "ckpt", dtype=mx.float32)
+    cfg = model.config
+    embed, head = _target(ref)
+    hidden = cfg.hidden_size
+    norm = nn.RMSNorm(hidden)
+    lm = SimpleNamespace(
+        model=SimpleNamespace(layers=[None] * 52, norm=norm, embed_tokens=embed),
+        lm_head=head,
+        args=SimpleNamespace(hidden_size=hidden),
+    )
+    drafter = GlimmerTetherDrafter(model, lm, block_size=9, source_path=str(out))
+    rows = 9  # verify rows: the bonus and eight drafts
+    mx.random.seed(3)
+    k_all = mx.random.normal((len(cfg.target_kv_layer_ids), 1, 2, ctx + rows, 128))
+    v_all = mx.random.normal((len(cfg.target_kv_layer_ids), 1, 2, ctx + rows, 128))
+    captured = [mx.random.normal((1, rows, hidden))]
+
+    def batch():
+        caches = [None] * 52
+        for i, l_idx in enumerate(cfg.target_kv_layer_ids):
+            caches[l_idx] = _kv_cache(np.array(k_all[i]), np.array(v_all[i]))
+        return SimpleNamespace(prompt_cache=caches, uids=[7], tokens=[[1]], samplers=[None], fallback_sampler=None)
+
+    for count in range(1, rows + 1):
+        anchor_tok = mx.array([int(count * 37)], dtype=mx.int32)
+        state = SimpleNamespace(uid=7, depth=8, controller=None)
+        assert drafter.predraft(batch(), state, captured, mx.array([count]), anchor_tok)
+        drafter.adopt_predraft(state, count)
+        early = np.array(state.drafts)
+
+        gb = batch()
+        for c in gb.prompt_cache:
+            if c is not None:
+                c.trim(rows - count)
+        state2 = SimpleNamespace(uid=8, depth=8, controller=None)
+        drafter.draft([(gb, state2, [captured[0][:, :count]], anchor_tok, None)])
+        late = np.array(state2.drafts)
+        assert (early == late).all(), (count, early, late)
+
+        # Same features, not only the same argmax.
+        anchor_pos = mx.array([ctx + count - 1])
+        masked, masks, exact = [], [], []
+        for i in range(len(cfg.target_kv_layer_ids)):
+            full = _kv_cache(np.array(k_all[i]), np.array(v_all[i]))
+            k, v, keep = read_target_kv_for_anchor(full, 0, 128, 8, rows, anchor_pos, mx.float32)
+            masked.append((k, v))
+            masks.append(keep)
+            exact.append(read_target_kv(gb.prompt_cache[cfg.target_kv_layer_ids[i]], 0, 128, 8, mx.float32)[:2])
+        h = norm(captured[0][:, count - 1])
+        a = model.forward_features(embed(anchor_tok), h, masked, anchor_pos, 8, masks)[1]
+        b = model.forward_features(embed(anchor_tok), h, exact, anchor_pos, 8)[1]
+        assert float(mx.abs(a - b).max()) < 1e-4
