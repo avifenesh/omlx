@@ -32,6 +32,7 @@ import mlx.nn as nn
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from .depth import DepthStats, DraftDepthController
+from .vocabulary import RECENT_TOKENS, DraftVocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -685,6 +686,8 @@ def tether_draft(
     k_blk: int,
     masks=None,
     return_scores: bool = False,
+    vocabulary=None,
+    head_rows=None,
 ):
     """Greedy block draft with top-k token feedback. `anchor_hidden: [B, H]`, `bonus_id: [B]`.
 
@@ -693,7 +696,11 @@ def tether_draft(
     cfg = model.config
     bonus_emb = embed_tokens(bonus_id)
     u_slots, base_hidden = model.forward_features_fast(bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks)
-    base_logits = lm_head(base_hidden)  # [B, K, V]
+    if head_rows is not None:
+        # Only the rows of the scripts in use; columns map to token ids through head_rows.ids.
+        base_logits = vocabulary.logits(base_hidden, head_rows)
+    else:
+        base_logits = lm_head(base_hidden)  # [B, K, V]
     k_cand = min(cfg.shortlist_k, int(base_logits.shape[-1]))
     fb = model.token_feedback
     qhead = _affine_head(lm_head)
@@ -701,7 +708,10 @@ def tether_draft(
 
     def candidates(logits):
         idx = mx.argpartition(-logits, k_cand - 1, axis=-1)[..., :k_cand].astype(mx.uint32)
-        return idx, mx.take_along_axis(logits, idx, axis=-1).astype(mx.float32)
+        vals = mx.take_along_axis(logits, idx, axis=-1).astype(mx.float32)
+        if head_rows is not None:
+            idx = head_rows.ids[idx].astype(mx.uint32)
+        return idx, vals
 
     def delta_scores(delta, ids):
         # delta: [B, H]; ids: [B, C] -> [B, C]
@@ -739,6 +749,8 @@ def tether_draft(
                 prev_emb = embed_tokens(nxt)
     else:
         tok0 = mx.argmax(base_logits[:, 0], axis=-1).astype(mx.uint32)
+        if head_rows is not None:
+            tok0 = head_rows.ids[tok0].astype(mx.uint32)
         chosen.append(tok0)
         if k_blk > 1:
             top_ids, top_vals = candidates(base_logits[:, 1:])
@@ -798,6 +810,7 @@ class GlimmerTetherDrafter:
         self._state_batch: dict[Any, Any] = {}
         self._predraft: tuple | None = None
         self._depth_stats: DepthStats | None = None
+        self.vocabulary = None
         lm_head = target_language_model.lm_head
         self._vocab = int(lm_head.weight.shape[0]) if hasattr(lm_head, "weight") else int(cfg.vocab_size)
 
@@ -924,7 +937,8 @@ class GlimmerTetherDrafter:
             kv_pairs.append((keys, values))
             masks.append(keep)
         k_blk = self._proposal_count(state)
-        tokens = self._draft(hidden, anchor.reshape(1).astype(mx.int32), kv_pairs, anchor_pos, k_blk, masks)
+        tokens = self._draft(hidden, anchor.reshape(1).astype(mx.int32), kv_pairs, anchor_pos, k_blk, masks,
+                             head_rows=self._head_rows(gen_batch, state))
         mx.async_eval(tokens)
         self._predraft = (state.uid, tokens, hidden)
         return True
@@ -952,7 +966,7 @@ class GlimmerTetherDrafter:
             return uids.index(uid)
         return min(job_idx, n_rows - 1)
 
-    def draft_row(self, gen_batch: Any, uid: Any, anchor_hidden: mx.array, bonus_id: mx.array, k_blk: int, job_idx: int = 0):
+    def draft_row(self, gen_batch: Any, uid: Any, anchor_hidden: mx.array, bonus_id: mx.array, k_blk: int, job_idx: int = 0, head_rows=None):
         caches = gen_batch.prompt_cache
         first = getattr(caches[self.kv_layer_ids[0]], "kv_cache", caches[self.kv_layer_ids[0]])
         offset = first.offset
@@ -964,9 +978,22 @@ class GlimmerTetherDrafter:
             keys, values, length = read_target_kv(caches[l_idx], row, self.kv_window, self.kv_sink, dt)
             kv_pairs.append((keys, values))
         anchor_pos = mx.array([max(0, length - 1)], dtype=mx.int32)
-        return self._draft(anchor_hidden, bonus_id.reshape(1).astype(mx.int32), kv_pairs, anchor_pos, k_blk)
+        return self._draft(anchor_hidden, bonus_id.reshape(1).astype(mx.int32), kv_pairs, anchor_pos, k_blk, head_rows=head_rows)
 
-    def _draft(self, anchor_hidden, bonus_id, kv_pairs, anchor_pos, k_blk, masks=None) -> mx.array:
+    def _head_rows(self, gen_batch: Any, state: Any):
+        """The vocabulary rows to rank candidates from, by the scripts of the row's recent tokens."""
+        if self.vocabulary is None or gen_batch is None:
+            return None
+        emitted = getattr(gen_batch, "tokens", None)
+        if not emitted:
+            return None
+        queued = [int(entry[0]) for entry in getattr(state, "queue", ())]
+        recent = [*emitted[0][-RECENT_TOKENS:], *queued][-RECENT_TOKENS:]
+        if not recent:
+            return None
+        return self.vocabulary.select([recent])
+
+    def _draft(self, anchor_hidden, bonus_id, kv_pairs, anchor_pos, k_blk, masks=None, head_rows=None) -> mx.array:
         return tether_draft(
             self.model,
             embed_tokens=self.language_model.model.embed_tokens,
@@ -977,6 +1004,8 @@ class GlimmerTetherDrafter:
             anchor_pos=anchor_pos,
             k_blk=k_blk,
             masks=masks,
+            vocabulary=self.vocabulary,
+            head_rows=head_rows,
         )[0]
 
     def _commit(self, state: Any, tokens: mx.array) -> None:
@@ -1004,12 +1033,13 @@ class GlimmerTetherDrafter:
             if anchor_hidden is None:
                 raise RuntimeError(f"Glimmer Tether has no hidden for uid={state.uid!r}")
             k_blk = self._proposal_count(state)
-            tokens = self.draft_row(gen_batch, state.uid, anchor_hidden, committed.reshape(-1)[-1:], k_blk, job_idx)
+            tokens = self.draft_row(gen_batch, state.uid, anchor_hidden, committed.reshape(-1)[-1:], k_blk, job_idx,
+                                    head_rows=self._head_rows(gen_batch, state))
             self._commit(state, tokens)
             mx.async_eval(state.drafts)
 
 
-def load_glimmer_tether_drafter(path: str, target_model: Any, *, block_size: int | None = None,
+def load_glimmer_tether_drafter(path: str, target_model: Any, *, tokenizer: Any = None, block_size: int | None = None,
                                 verify_mode: str | None = None, window_size: int | None = None,
                                 quant_enabled: bool = False, quant_bits: int = 4,
                                 quant_group_size: int = 64) -> GlimmerTetherDrafter:
@@ -1031,6 +1061,8 @@ def load_glimmer_tether_drafter(path: str, target_model: Any, *, block_size: int
         raise ValueError("Tether block must cover the anchor and one proposal")
     drafter = GlimmerTetherDrafter(model, language_model, block_size=block, source_path=path,
                                    adaptive=resolve_verify_mode(verify_mode), window_size=window_size)
+    if tokenizer is not None:
+        drafter.vocabulary = DraftVocabulary.build(language_model.lm_head, tokenizer)
     logger.info("Glimmer Tether loaded: path=%s block=%d kv_layers=%s window=%d sink=%d",
                 path, block, drafter.kv_layer_ids, drafter.kv_window, drafter.kv_sink)
     return drafter
