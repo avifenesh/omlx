@@ -1536,6 +1536,7 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "laguna",
         "mimo_v2",
         "mimo_v2_flash",
+        "muse_glimmer",
     ),
 }
 
