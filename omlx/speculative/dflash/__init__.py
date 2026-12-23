@@ -286,8 +286,14 @@ def load_dflash_drafter(
     """
     tether_config = Path(path).expanduser() / "config.json"
     if tether_config.is_file():
+        from .glimmer_native import is_glimmer_native_config, load_glimmer_native_drafter
         from .glimmer_tether import is_glimmer_tether_config, load_glimmer_tether_drafter
 
+        if is_glimmer_native_config(json.loads(tether_config.read_text())):
+            return load_glimmer_native_drafter(  # type: ignore[return-value]
+                str(Path(path).expanduser()), target_model, tokenizer=tokenizer, block_size=block_size,
+                verify_mode=verify_mode,
+            )
         if is_glimmer_tether_config(json.loads(tether_config.read_text())):
             return load_glimmer_tether_drafter(  # type: ignore[return-value]
                 str(Path(path).expanduser()),
