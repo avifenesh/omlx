@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from functools import wraps
 
 import mlx.core as mx
@@ -1768,6 +1769,87 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     return None
 
 
+# GPU generations whose verify routes above were chosen by measurement.
+_TUNED_GENERATIONS = range(13, 18)
+_TIMED_ROUNDS = 5
+_TIMED_ROUTES: dict = {}
+
+
+def _untuned_gpu() -> bool:
+    from omlx.utils.hardware import get_apple_gpu_generation
+
+    return get_apple_gpu_generation() not in _TUNED_GENERATIONS
+
+
+def _timed_route(layer, x2, rows: int, K: int, N: int):
+    """Fastest verify kernel for this projection shape, timed once on the running GPU.
+
+    For a GPU the fixed routes were not tuned on (a new generation, or a
+    virtual GPU that reports none): stock qmm and every eligible kernel run on
+    the caller's rows, fastest of a few runs each in turns, and the winner is
+    kept for the shape. Returns a route name, or None for stock.
+    """
+    import mlx.core as mx
+
+    key = (rows, K, N, int(layer.bits), int(layer.group_size), x2.dtype, layer.scales.dtype)
+    if key in _TIMED_ROUTES:
+        return _TIMED_ROUTES[key]
+    bits, gs, dtype = int(layer.bits), int(layer.group_size), x2.dtype
+    routes = [None]
+    if rows <= 6 and vk_eligible(rows, K, N, bits, gs, dtype):
+        routes.append("vk")
+    if sg8_eligible(rows, K, N, bits, gs, dtype):
+        routes.append("sg8")
+    if mma_eligible(rows, K, N, bits, gs, dtype):
+        routes.append("mma")
+    if len(routes) == 1:
+        _TIMED_ROUTES[key] = None
+        return None
+
+    def build(route):
+        if route is None:
+            return mx.quantized_matmul(
+                x2, layer.weight, layer.scales, layer.biases,
+                transpose=True, group_size=gs, bits=bits,
+            )
+        return run_route(layer, x2, route)
+
+    mx.eval(x2)
+    reference = build(None)
+    best, best_time = None, float("inf")
+    timings = {}
+    for route in routes:
+        try:
+            out = build(route)
+            if out is None:
+                continue
+            mx.eval(out)
+            if route is not None and not mx.allclose(
+                out.astype(mx.float32), reference.astype(mx.float32), rtol=5e-2, atol=5e-2
+            ).item():
+                continue
+            fastest = float("inf")
+            for _ in range(_TIMED_ROUNDS):
+                array = build(route)
+                mx.synchronize()
+                started = time.perf_counter()
+                mx.eval(array)
+                mx.synchronize()
+                fastest = min(fastest, time.perf_counter() - started)
+        except Exception:
+            logger.debug("verify route %s failed its timing", route, exc_info=True)
+            continue
+        timings[route or "stock"] = round(fastest * 1e3, 3)
+        if fastest < best_time:
+            best, best_time = route, fastest
+    _TIMED_ROUTES[key] = best
+    logger.info(
+        "verify qmm route for rows=%d K=%d N=%d on this GPU: %s (%s ms)",
+        rows, K, N, best or "stock", timings,
+    )
+    return best
+
+
 def run_route(layer, x2, route: str, *, sums=None):
     """``layer`` applied to the (rows, K) input ``x2`` through the ``route`` kernel.
 
@@ -1846,7 +1928,9 @@ def apply_verify_qmm_patch() -> bool:
         N = self.scales.shape[0]
         if 6 <= rows <= 16 and stock_qmv_nax(K, N, self.bits):
             return orig_call(self, x)
-        if tensor_rows_route(self, rows, x.dtype):
+        if _untuned_gpu():
+            route = _timed_route(self, x.reshape(rows, K), rows, K, N)
+        elif tensor_rows_route(self, rows, x.dtype):
             route = "skinny"
         else:
             route = _verify_route(rows, K, N, self.bits, self.group_size, x.dtype)
