@@ -1552,10 +1552,20 @@ def _float_bits(value: float) -> int:
     return struct.unpack("I", struct.pack("f", value))[0]
 
 
+# Set when the device cannot load a TensorOps attention kernel at all. Each new
+# signature would otherwise compile its kernel and fail again, about 2 s apiece
+# on the first long-context verifies.
+_TENSOR_OPS_UNLOADABLE = False
+
+
 @lru_cache(maxsize=1)
+def _metal_available() -> bool:
+    return hasattr(mx, "metal") and mx.metal.is_available()
+
+
 def _tensor_ops_available() -> bool:
     # Systems without Metal TensorOps fail the first launch and use the portable path.
-    return hasattr(mx, "metal") and mx.metal.is_available()
+    return not _TENSOR_OPS_UNLOADABLE and _metal_available()
 
 
 def _padded_rows(active_rows: int) -> int:
@@ -1891,6 +1901,9 @@ def _native_attention(
         if is_command_buffer_error(error):
             raise
         _NATIVE_LAUNCHABLE[signature] = False
+        if "Unable to load kernel" in str(error):
+            global _TENSOR_OPS_UNLOADABLE
+            _TENSOR_OPS_UNLOADABLE = True
         logger.warning(
             "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d (%s); "
             "using the simdgroup kernel where it applies, else portable attention",
