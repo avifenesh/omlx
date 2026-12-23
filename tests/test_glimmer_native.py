@@ -153,3 +153,28 @@ def test_affine8_global_layer_reads():
     for x, y in zip(fa, fb):
         cos = float((x * y).sum() / (mx.linalg.norm(x) * mx.linalg.norm(y)))
         assert cos > 0.999
+
+
+def test_sampled_q_uses_the_served_logit_map():
+    """A sampled draft's q is softmax(softcap * tanh(multiplier * z / softcap)) of the head logits, with
+    the checkpoint's map when it sets one and the target's otherwise."""
+    from omlx.speculative.dflash.glimmer_native import _logit_map
+    from omlx.utils.sampling import make_sampler
+
+    target, native = _target(), _native()
+    view = _TextView(target)
+    assert _logit_map(native.config, view) == (target.args.output_multiplier, target.args.final_logit_softcapping)
+    native.config.logit_multiplier, native.config.logit_softcap = 0.5, 7.0
+    assert _logit_map(native.config, view) == (0.5, 7.0)
+    tokens = list(range(5, 45))
+    cache = target.make_cache()
+    _prefill(target, tokens, cache)
+    ctx = [read_mirror_ctx(cache[i], sl, len(tokens), mx.float32) for i, sl in zip(native.config.mirror_layers, native.config.sliding)]
+    state = mx.random.normal((1, H))
+    sampler = make_sampler(temp=1.0)
+    toks, qs = native_draft(native, view, target.lm_head, state, 7, len(tokens) - 1, ctx, 1, sampler=sampler, vocab_size=V)
+    _, finals = native_draft(native, view, target.lm_head, state, 7, len(tokens) - 1, ctx, 1, return_hidden=True)
+    z = target.lm_head(finals[0]).reshape(-1).astype(mx.float32) * 0.5
+    want = mx.tanh(z / 7.0) * 7.0
+    want = want - mx.logsumexp(want)
+    assert float(mx.abs(qs[0] - want).max()) < 1e-4

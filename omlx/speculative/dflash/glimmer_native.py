@@ -55,6 +55,10 @@ class GlimmerNativeConfig:
     adapter_dim: int = 2048
     adapter_blocks: int = 2
     block_size: int = 8
+    # The served-logit map the drafter was trained against, softcap * tanh(multiplier * z / softcap);
+    # when absent, the target's own output multiplier and softcap.
+    logit_multiplier: float | None = None
+    logit_softcap: float | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "GlimmerNativeConfig":
@@ -248,6 +252,14 @@ def _ctx_mask(pos: mx.array, anchor: mx.array, query: mx.array, sliding: bool, w
     return keep
 
 
+def _logit_map(cfg: GlimmerNativeConfig, text_model: Any) -> tuple[float, float | None]:
+    """(multiplier, softcap) of the draft distribution: the checkpoint's, else the target's served map."""
+    args = getattr(text_model, "args", None)
+    mult = cfg.logit_multiplier if cfg.logit_multiplier is not None else getattr(args, "output_multiplier", 1.0)
+    cap = cfg.logit_softcap if cfg.logit_softcap is not None else getattr(args, "final_logit_softcapping", None)
+    return float(mult or 1.0), (float(cap) if cap else None)
+
+
 def native_draft(model: GlimmerNativeModel, text_model: Any, lm_head: Any, state: mx.array, bonus_id,
                  anchor_pos, ctx: list[tuple], k_blk: int, vocabulary=None, head_rows=None,
                  return_hidden: bool = False, forced: list[int] | None = None, sampler=None,
@@ -303,8 +315,7 @@ def native_draft(model: GlimmerNativeModel, text_model: Any, lm_head: Any, state
         else:
             from ...patches.mlx_lm_mtp import batch_generator as bg
 
-            mult = float(getattr(text_model.args, "output_multiplier", 1.0) or 1.0) if hasattr(text_model, "args") else 1.0
-            cap = getattr(getattr(text_model, "args", None), "final_logit_softcapping", None)
+            mult, cap = _logit_map(cfg, text_model)
             if head_rows is not None:
                 part = vocabulary.logits(hf.reshape(1, 1, -1), head_rows, multiplier=mult, softcap=cap).reshape(1, -1)
                 full = mx.full((1, int(vocab_size)), -float("inf"), dtype=mx.float32)
