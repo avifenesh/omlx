@@ -48,8 +48,9 @@ from .glimmer_tether import _affine_head, _fused_pick_eligible, fused_pick
 logger = logging.getLogger(__name__)
 
 CANDIDATES = 64
-# Tuned live on the M5 Pro (see the commit): slots whose confidence falls below it are not verified.
-CONF_THRESHOLD = 0.5
+# Tuned live on the M5 Pro, 24 GB build, T=0 (tok/s: 0.3 -> 23.8, 0.5 -> 21.9, 0.7 -> 21.1 with the
+# cut applied after the block; drafting stops at the slot that falls below it).
+CONF_THRESHOLD = 0.3
 
 
 class _EncoderLayer(nn.Module):
@@ -207,7 +208,7 @@ def trunk_block(model: GlimmerBlockModel, text_model: Any, state: mx.array, bonu
 def block_draft(model: GlimmerBlockModel, text_model: Any, lm_head: Any, state: mx.array, bonus_id, anchor: int,
                 ctx: list, k: int, *, vocabulary=None, head_rows=None, sampler=None, vocab_size: int | None = None,
                 full_head: bool = False, forced: list[int] | None = None, compiled: dict | None = None,
-                want_conf: bool = False):
+                want_conf: bool = False, stop_below: float | None = None):
     """Draft K tokens after the bonus. Returns dict(tokens [K], accepts (q rows, sampled only),
     conf [K] (with a confidence head), finals (full_head only: each slot's corrected final hidden)).
 
@@ -272,6 +273,9 @@ def block_draft(model: GlimmerBlockModel, text_model: Any, lm_head: Any, state: 
         if want_conf and cfg.conf_head:
             confs.append(model.conf_prob(feats, served))
         out.append(tok)
+        if stop_below is not None and confs and s + 1 < k and float(confs[-1].item()) < stop_below:
+            # The verify would not take the slots after this one: stop drafting (one host read per slot).
+            break
         if forced is not None and s < len(forced):
             tok = mx.array([forced[s]], dtype=mx.uint32)
     res = {"tokens": mx.concatenate(out).astype(mx.uint32), "accepts": accepts}
@@ -331,11 +335,11 @@ class GlimmerBlockDrafter(GlimmerNativeDrafter):
                               self._ctx_ordered(caches), k, vocabulary=self.vocabulary,
                               head_rows=self._head_rows(gen_batch, state), sampler=self._sampler(gen_batch, state),
                               vocab_size=self._vocab, compiled=self._block_compiled(),
-                              want_conf=self.conf_threshold is not None)
+                              want_conf=self.conf_threshold is not None, stop_below=self.conf_threshold)
             tokens, accepts = res["tokens"], res["accepts"]
             if "conf" in res and k > 1:
                 # The verify takes the slots before the first whose confidence falls below the threshold
-                # (at least one): one host read after the block, before the verify is built.
+                # (at least one); drafting stopped at that slot.
                 keep = mx.cumprod((res["conf"] >= self.conf_threshold).astype(mx.int32))
                 n = max(1, int(keep.sum().item()))
                 tokens, accepts = tokens[:n], accepts[:n]
