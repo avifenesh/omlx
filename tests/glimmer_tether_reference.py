@@ -18,11 +18,12 @@ VOCAB = 4096
 
 
 def main(out: Path, case: str) -> None:
-    torch.manual_seed(1234 if case == "nope" else 99)
-    cfg = Qwen4TetherConfig.glimmer_defaults()
+    torch.manual_seed({"nope": 1234, "mixed": 99, "all13": 7}[case])
+    # all13: every full-attention layer (3, 7, ..., 51), the shipped Glimmer Tether layout.
+    cfg = Qwen4TetherConfig.glimmer_defaults(num_draft_layers=13 if case == "all13" else 5)
     cfg.vocab_size = VOCAB
     if case == "mixed":
-        cfg.target_kv_nope = (True, False, True, False)
+        cfg.target_kv_nope = tuple(i % 2 == 0 for i in range(cfg.num_draft_layers))
     model = Qwen4TetherModel(cfg).float().eval()
     with torch.no_grad():
         for name, p in model.named_parameters():
@@ -38,7 +39,8 @@ def main(out: Path, case: str) -> None:
     head = torch.randn(VOCAB, hidden) * 0.03
     k_blk = cfg.default_block_size
     data = {"embed": embed, "head": head}
-    for name, ctx in (("long", 300), ("short", 60)):
+    # Contexts past kv_window_size, so the sinks and the local window both bind, and inside it.
+    for name, ctx in (("long", 2000), ("short", 300)):
         kv = [(torch.randn(1, 2, ctx, 128), torch.randn(1, 2, ctx, 128)) for _ in cfg.target_kv_layer_ids]
         anchor_hidden = torch.randn(1, hidden) * 3
         bonus = torch.tensor([int(torch.randint(0, VOCAB, (1,)))])

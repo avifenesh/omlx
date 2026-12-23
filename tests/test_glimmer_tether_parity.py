@@ -51,7 +51,7 @@ def _reference(tmp_path_factory, case):
     return out, dict(np.load(out / "ref.npz"))
 
 
-@pytest.fixture(scope="module", params=["nope", "mixed"])
+@pytest.fixture(scope="module", params=["nope", "mixed", "all13"])
 def reference(request, tmp_path_factory):
     return request.param, *_reference(tmp_path_factory, request.param)
 
@@ -135,9 +135,9 @@ def test_quantized_cache_window_matches_dense(reference):
     dense = _kv_cache(ref["long.k"][0], ref["long.v"][0])
     quant = Affine8KVCache()
     quant.update_and_fetch(k, v)
-    dk, dv, dl = read_target_kv(dense, 0, 128, 8, mx.float32)
-    qk, qv, ql = read_target_kv(quant, 0, 128, 8, mx.float32)
-    assert dl == ql == 300 and dk.shape == qk.shape == (1, 2, 128, 128)
+    dk, dv, dl = read_target_kv(dense, 0, 1024, 16, mx.float32)
+    qk, qv, ql = read_target_kv(quant, 0, 1024, 16, mx.float32)
+    assert dl == ql == 2000 and dk.shape == qk.shape == (1, 2, 1024, 128)
     rel = float(mx.abs(qk - dk).max() / mx.abs(dk).max())
     assert rel < 0.02, rel
     assert float(mx.abs(qv - dv).max() / mx.abs(dv).max()) < 0.02
@@ -158,7 +158,8 @@ def test_quantized_head_feedback_matches_dense_fallback(reference):
             return self.inner(x)
 
     kv = [
-        read_target_kv(_kv_cache(ref["short.k"][i], ref["short.v"][i]), 0, 128, 8, mx.float32)[:2]
+        read_target_kv(_kv_cache(ref["short.k"][i], ref["short.v"][i]), 0, model.config.kv_window_size,
+                       model.config.kv_sink_tokens, mx.float32)[:2]
         for i in range(len(model.config.target_kv_layer_ids))
     ]
     args = dict(
@@ -166,7 +167,7 @@ def test_quantized_head_feedback_matches_dense_fallback(reference):
         anchor_hidden=mx.array(ref["short.anchor_hidden"]),
         bonus_id=mx.array(ref["short.bonus"]).astype(mx.int32),
         kv_pairs=kv,
-        anchor_pos=mx.array([59], dtype=mx.int32),
+        anchor_pos=mx.array([299], dtype=mx.int32),
         k_blk=8,
         return_scores=True,
     )
@@ -177,7 +178,7 @@ def test_quantized_head_feedback_matches_dense_fallback(reference):
         assert float(mx.abs(a - b).max()) < 1e-2
 
 
-@pytest.mark.parametrize("ctx", [60, 300])
+@pytest.mark.parametrize("ctx", [300, 2000])
 def test_predraft_matches_draft_after_commit(reference, ctx):
     """A block drafted before the host knows the commit count equals the one drafted after it."""
     from types import SimpleNamespace
@@ -194,6 +195,7 @@ def test_predraft_matches_draft_after_commit(reference, ctx):
         args=SimpleNamespace(hidden_size=hidden),
     )
     drafter = GlimmerTetherDrafter(model, lm, block_size=9, source_path=str(out))
+    win, sink = drafter.kv_window, drafter.kv_sink
     rows = 9  # verify rows: the bonus and eight drafts
     mx.random.seed(3)
     k_all = mx.random.normal((len(cfg.target_kv_layer_ids), 1, 2, ctx + rows, 128))
@@ -227,10 +229,10 @@ def test_predraft_matches_draft_after_commit(reference, ctx):
         masked, masks, exact = [], [], []
         for i in range(len(cfg.target_kv_layer_ids)):
             full = _kv_cache(np.array(k_all[i]), np.array(v_all[i]))
-            k, v, keep = read_target_kv_for_anchor(full, 0, 128, 8, rows, anchor_pos, mx.float32)
+            k, v, keep = read_target_kv_for_anchor(full, 0, win, sink, rows, anchor_pos, mx.float32)
             masked.append((k, v))
             masks.append(keep)
-            exact.append(read_target_kv(gb.prompt_cache[cfg.target_kv_layer_ids[i]], 0, 128, 8, mx.float32)[:2])
+            exact.append(read_target_kv(gb.prompt_cache[cfg.target_kv_layer_ids[i]], 0, win, sink, mx.float32)[:2])
         h = norm(captured[0][:, count - 1])
         a = model.forward_features(embed(anchor_tok), h, masked, anchor_pos, 8, masks)[1]
         b = model.forward_features(embed(anchor_tok), h, exact, anchor_pos, 8)[1]
