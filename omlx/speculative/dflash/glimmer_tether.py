@@ -74,6 +74,18 @@ class GlimmerTetherConfig:
     split_swiglu_proj: bool = True
     feedback_dim: int = 768
     eos_token_id: int = 200001
+    # Reader of the target caches: "tether" (learned q norm, tanh gate) or "glimmer" (GlimmerKvRead: the
+    # target layer's own read with the Tether's projections).
+    cross_reader: str = "tether"
+    qk_scale_factor: float = 0.0
+    reader_post_norm_eps: float = 1e-8
+    # Per target KV layer: > 0 the window seen from each draft query's position, 0 the whole context up to
+    # the anchor, < 0 the first 16 positions plus the newest |w| up to the anchor. Empty: kv_window_size /
+    # kv_sink_tokens for every layer.
+    target_kv_windows: tuple[int, ...] = ()
+    # Draft slot s queries at anchor + query_pos_offset + s.
+    query_pos_offset: int = 0
+    use_token_feedback: bool = True
     # Features this runtime does not implement; a checkpoint that sets them is refused.
     use_gdn_state_readout: bool = False
     use_trilinear_selector: bool = False
@@ -88,6 +100,8 @@ class GlimmerTetherConfig:
                 merged[key] = tuple(int(x) for x in merged[key])
         if "target_kv_nope" in merged:
             merged["target_kv_nope"] = tuple(bool(x) for x in merged["target_kv_nope"])
+        if "target_kv_windows" in merged:
+            merged["target_kv_windows"] = tuple(int(x) for x in merged["target_kv_windows"])
         cfg = cls(**merged)
         cfg.validate()
         return cfg
@@ -105,6 +119,9 @@ class GlimmerTetherConfig:
 
     def layer_nope(self, index: int) -> bool:
         return bool(self.target_kv_nope[index]) if index < len(self.target_kv_nope) else False
+
+    def layer_window(self, index: int) -> int:
+        return int(self.target_kv_windows[index]) if index < len(self.target_kv_windows) else int(self.kv_window_size)
 
 
 def is_glimmer_tether_config(config: dict[str, Any]) -> bool:
@@ -253,6 +270,50 @@ class BlockSelfAttention(nn.Module):
         return out
 
 
+class GlimmerKvRead(nn.Module):
+    """Reads a Glimmer attention layer's cache the way the layer itself reads it (Myron GlimmerKvRead).
+
+    q = rms(q_proj(pre_norm(h))) * qk_scale_factor (scaleless RMSNorm over head_dim; the stored keys are
+    already normed), RoPE at the draft position on local layers (their keys are stored rotated), logits
+    q.k * head_dim^-0.5, read * sigmoid(gate_proj(pre_norm(h))), o_proj, then a centered RMSNorm. The
+    projections are the Tether's own; none of the target's weights is used.
+    """
+
+    def __init__(self, cfg: GlimmerTetherConfig, nope: bool):
+        super().__init__()
+        d = cfg.d_draft
+        self.nope = nope
+        self.num_kv_heads = cfg.target_num_kv_heads
+        self.num_q_heads = cfg.cross_num_q_heads
+        self.head_dim = cfg.target_head_dim
+        self.scale = self.head_dim**-0.5
+        self.qk_scale = float(cfg.qk_scale_factor or 1.0)
+        self.eps = cfg.rms_norm_eps
+        self.rotary_dim = cfg.rotary_dim
+        self.rope_theta = cfg.rope_theta
+        self.pre_norm = ZeroCenteredRMSNorm(d, cfg.rms_norm_eps)
+        self.q_proj = nn.Linear(d, self.num_q_heads * self.head_dim, bias=False)
+        self.gate_proj = nn.Linear(d, self.num_q_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_q_heads * self.head_dim, d, bias=False)
+        self.post_norm = ZeroCenteredRMSNorm(d, cfg.reader_post_norm_eps)
+
+    def query(self, x: mx.array, qpos0: mx.array) -> mx.array:
+        """x [B, K, d] (pre-normed) -> q [B, H, K, D] at positions qpos0 .. qpos0+K-1."""
+        b, k, _ = x.shape
+        q = self.q_proj(x).reshape(b, k, self.num_q_heads, self.head_dim).astype(mx.float32)
+        q = (q * mx.rsqrt(mx.mean(mx.square(q), axis=-1, keepdims=True) + self.eps) * self.qk_scale).astype(x.dtype)
+        q = q.transpose(0, 2, 1, 3)
+        if not self.nope:
+            q = mx.fast.rope(q, self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=qpos0)
+        return q
+
+    def finish(self, x: mx.array, attended: mx.array) -> mx.array:
+        b, k, _ = x.shape
+        att = attended.transpose(0, 2, 1, 3).reshape(b, k, -1)
+        att = att * mx.sigmoid(self.gate_proj(x))
+        return self.post_norm(self.o_proj(att))
+
+
 class SwiGluMlp(nn.Module):
     def __init__(self, cfg: GlimmerTetherConfig):
         super().__init__()
@@ -304,7 +365,10 @@ class TokenFeedbackCell(nn.Module):
 class TetherLayer(nn.Module):
     def __init__(self, cfg: GlimmerTetherConfig, index: int):
         super().__init__()
-        self.ctx_attn = TargetKvCrossAttention(cfg, cfg.layer_nope(index))
+        if cfg.cross_reader == "glimmer":
+            self.ctx_attn = GlimmerKvRead(cfg, cfg.layer_nope(index))
+        else:
+            self.ctx_attn = TargetKvCrossAttention(cfg, cfg.layer_nope(index))
         self.blk_attn = BlockSelfAttention(cfg)
         self.mlp = SwiGluMlp(cfg)
         if cfg.use_dynamic_conv:
@@ -364,7 +428,8 @@ class GlimmerTetherModel(nn.Module):
         self.final_norm = ZeroCenteredRMSNorm(d, cfg.rms_norm_eps)
         self.out_proj = nn.Linear(d, cfg.hidden_size, bias=False)
         self.pre_head_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.token_feedback = TokenFeedbackCell(cfg)
+        if cfg.use_token_feedback:
+            self.token_feedback = TokenFeedbackCell(cfg)
         # Not a module child: compiled functions stay out of the parameter tree.
         object.__setattr__(self, "_compiled", {})
         self._inv_freq = 1.0 / (
@@ -420,6 +485,8 @@ class GlimmerTetherModel(nn.Module):
         """
         dt = self.dtype
         h = self._fn(f"encode{k_blk}", lambda: lambda e, a: self._encode(e, a, k_blk))(bonus_emb, anchor_hidden)
+        if self.config.cross_reader == "glimmer":
+            return self._reader_features(h, kv_pairs, anchor_pos, k_blk)
         cos_sin = self.rope_cos_sin(anchor_pos, k_blk, dt)
         for i, layer in enumerate(self.layers):
             attn = layer.ctx_attn
@@ -433,6 +500,18 @@ class GlimmerTetherModel(nn.Module):
                 mask=None if masks is None else masks[i],
             )
             h = self._fn(f"rest{i}", lambda layer=layer: lambda x, o: _layer_rest(layer, x, o))(h, out)
+        tail = self._fn("tail", lambda: lambda x: self.pre_head_norm(self.out_proj(self.final_norm(x))))
+        return h, tail(h)
+
+    def _reader_features(self, h, reads, anchor_pos, k_blk):
+        """Layers with the Glimmer reader: reads[i] attends the target's cache of layer i."""
+        qpos0 = (anchor_pos.reshape(()) + int(self.config.query_pos_offset)).astype(mx.int32)
+        for i, layer in enumerate(self.layers):
+            attn = layer.ctx_attn
+            x = self._fn(f"rn{i}", lambda attn=attn: lambda a: attn.pre_norm(a))(h)
+            q = self._fn(f"rq{i}", lambda attn=attn: lambda a, p: attn.query(a, p))(x, qpos0)
+            o = reads[i](q)
+            h = self._fn(f"rr{i}", lambda layer=layer: lambda a, xx, oo: layer._block_and_mlp(a + layer.ctx_attn.finish(xx, oo)))(h, x, o)
         tail = self._fn("tail", lambda: lambda x: self.pre_head_norm(self.out_proj(self.final_norm(x))))
         return h, tail(h)
 
@@ -665,6 +744,54 @@ def _affine_head(lm_head: Any):
     return None
 
 
+def _ring_positions(inner: Any, size: int, length: int) -> mx.array:
+    """Absolute position of every column of row 0 of a rotating (sliding) cache; -1 where no token is."""
+    idx = int(inner._idx)
+    offset = inner.offset if isinstance(inner.offset, int) else int(getattr(inner, "_offset", idx))
+    rotated = bool(inner.rotated) if hasattr(inner, "rotated") else (offset > size and idx < size)
+    cols = mx.arange(size, dtype=mx.int32)
+    if rotated:
+        # A wrapped ring holds the oldest positions from the write index on.
+        return mx.where(cols < idx, length - idx + cols, length - idx + cols - size)
+    return mx.where(cols < idx, length - idx + cols, -1)
+
+
+def target_read(cache: Any, row: int, window: int, length: int, k_blk: int, query_pos_offset: int, scale: float,
+                dtype) -> Any:
+    """A read of one target layer's live cache for K draft queries; returns q [1, H, K, D] -> [1, H, K, D].
+
+    window > 0: the layer's own sliding window seen from each draft query (anchor + offset + s), keys up
+    to the anchor, read in place from the rotating cache (column order is not position order once it
+    wraps); 0: the whole context, through the cache's own attention (8-bit KV is read packed); < 0: the
+    first 16 positions plus the newest |window|. The anchor is the newest committed position.
+    """
+    inner, raw_k, raw_v = _raw_kv(cache)
+    anchor = length - 1
+    if window > 0:
+        if hasattr(inner, "max_size") and hasattr(inner, "_idx"):
+            size = int(raw_k.shape[2]) if isinstance(raw_k, mx.array) else int(raw_k[0].shape[2])
+            pos = _ring_positions(inner, size, length)
+            keys, values = _gather_kv(inner, raw_k, raw_v, row, [(0, size)], dtype)
+        else:
+            start, end = _row_extent(inner, row)
+            pos = mx.arange(end - start, dtype=mx.int32)
+            keys, values = _gather_kv(inner, raw_k, raw_v, row, [(start, end)], dtype)
+        qpos = anchor + query_pos_offset + mx.arange(k_blk, dtype=mx.int32)[:, None]
+        keep = (pos[None] >= 0) & (pos[None] <= anchor) & (pos[None] > qpos - window)
+        mask = keep.reshape(1, 1, k_blk, -1)
+        return lambda q: mx.fast.scaled_dot_product_attention(
+            q, keys.astype(q.dtype), values.astype(q.dtype), scale=scale, mask=mask)
+    start, end = _row_extent(inner, row)
+    if window == 0:
+        if getattr(inner, "key_codec", None) is not None and callable(getattr(inner, "attention", None)) and row == 0:
+            return lambda q: inner.attention(q, scale=scale)
+        keys, values = _gather_kv(inner, raw_k, raw_v, row, [(start, end)], dtype)
+    else:
+        spans = window_spans(start, end, 1, 16 - window, 16)
+        keys, values = _gather_kv(inner, raw_k, raw_v, row, spans, dtype)
+    return lambda q: mx.fast.scaled_dot_product_attention(q, keys.astype(q.dtype), values.astype(q.dtype), scale=scale)
+
+
 def tether_draft(
     model: GlimmerTetherModel,
     *,
@@ -693,7 +820,7 @@ def tether_draft(
     else:
         base_logits = lm_head(base_hidden)  # [B, K, V]
     k_cand = min(cfg.shortlist_k, int(base_logits.shape[-1]))
-    fb = model.token_feedback
+    fb = getattr(model, "token_feedback", None) if "token_feedback" in model else None
     qhead = _affine_head(lm_head)
     dense_w = getattr(lm_head, "weight", None) if isinstance(lm_head, nn.Linear) else None
 
@@ -717,9 +844,16 @@ def tether_draft(
             return (rows @ delta[:, :, None]).squeeze(-1).astype(mx.float32)
         return mx.take_along_axis(lm_head(delta), ids, axis=-1).astype(mx.float32)
 
-    step = model._fn("fb_step", lambda: lambda u, e, s: fb.step(u, model.enorm(e.astype(u.dtype)), s))
     batch = int(bonus_id.shape[0])
     chosen, scores_out, ids_out = [], [], []
+    if fb is None:
+        # No token feedback: each slot's token is its base logits' argmax.
+        best = mx.argmax(base_logits, axis=-1)
+        tokens = (head_rows.ids[best] if head_rows is not None else best).astype(mx.uint32)
+        if return_scores:
+            return tokens, u_slots, base_hidden, base_logits, [], []
+        return tokens
+    step = model._fn("fb_step", lambda: lambda u, e, s: fb.step(u, model.enorm(e.astype(u.dtype)), s))
     state = mx.zeros((batch, fb.eff_dim), dtype=u_slots.dtype)
     if cfg.feedback_from_slot0:
         top_ids, top_vals = candidates(base_logits)
@@ -906,7 +1040,8 @@ class GlimmerTetherDrafter:
             return False
         gen_batch, state, captured, count, anchor = items[0]
         self._state_batch[state.uid] = gen_batch
-        if not captured:
+        if not captured or self.model.config.cross_reader == "glimmer":
+            # The Glimmer reader drafts after the commit (its windows follow the committed anchor).
             return False
         rows = captured[-1]  # (1, k + 1, H): every verify row
         n_rows = int(rows.shape[1])
@@ -964,6 +1099,17 @@ class GlimmerTetherDrafter:
         n_rows = int(offset.shape[0]) if isinstance(offset, mx.array) else 1
         row = self._cache_row(gen_batch, uid, n_rows, job_idx)
         dt = self.model.dtype
+        cfg = self.model.config
+        if cfg.cross_reader == "glimmer":
+            inner = getattr(caches[self.kv_layer_ids[-1]], "kv_cache", caches[self.kv_layer_ids[-1]])
+            start, end = _row_extent(inner, row)
+            length = end - start
+            scale = cfg.target_head_dim**-0.5
+            reads = [target_read(caches[l_idx], row, cfg.layer_window(i), length, k_blk, int(cfg.query_pos_offset),
+                                 scale, dt) for i, l_idx in enumerate(self.kv_layer_ids)]
+            anchor_pos = mx.array([max(0, length - 1)], dtype=mx.int32)
+            return self._draft(anchor_hidden, bonus_id.reshape(1).astype(mx.int32), reads, anchor_pos, k_blk,
+                               head_rows=head_rows)
         kv_pairs, length = [], 0
         for l_idx in self.kv_layer_ids:
             keys, values, length = read_target_kv(caches[l_idx], row, self.kv_window, self.kv_sink, dt)

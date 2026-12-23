@@ -18,12 +18,22 @@ VOCAB = 4096
 
 
 def main(out: Path, case: str) -> None:
-    torch.manual_seed({"nope": 1234, "mixed": 99, "all13": 7}[case])
+    torch.manual_seed({"nope": 1234, "mixed": 99, "all13": 7, "reader": 11, "reader_abl": 12}[case])
     # all13: every full-attention layer (3, 7, ..., 51), the shipped Glimmer Tether layout.
-    cfg = Qwen4TetherConfig.glimmer_defaults(num_draft_layers=13 if case == "all13" else 5)
+    cfg = Qwen4TetherConfig.glimmer_defaults(num_draft_layers=13 if case == "all13" else (4 if case.startswith("reader") else 5))
     cfg.vocab_size = VOCAB
     if case == "mixed":
         cfg.target_kv_nope = tuple(i % 2 == 0 for i in range(cfg.num_draft_layers))
+    reader = case.startswith("reader")
+    if reader:
+        # The Glimmer reader over target layers 48-51 (local 48-50, global 51), Myron 2c474f0.
+        cfg.cross_reader = "glimmer"
+        cfg.target_kv_layer_ids = (48, 49, 50, 51)
+        cfg.target_kv_nope = (False, False, False, True)
+        cfg.target_kv_windows = (2048, 2048, 2048, 0) if case == "reader" else (512, 512, 512, -1024)
+        cfg.cross_num_q_heads = 32
+        cfg.qk_scale_factor = 3.87
+        cfg.query_pos_offset = 1
     model = Qwen4TetherModel(cfg).float().eval()
     with torch.no_grad():
         for name, p in model.named_parameters():
@@ -40,12 +50,15 @@ def main(out: Path, case: str) -> None:
     k_blk = cfg.default_block_size
     data = {"embed": embed, "head": head}
     # Contexts past kv_window_size, so the sinks and the local window both bind, and inside it.
-    for name, ctx in (("long", 2000), ("short", 300)):
+    for name, ctx in (("long", 2500 if reader else 2000), ("short", 300)):
         kv = [(torch.randn(1, 2, ctx, 128), torch.randn(1, 2, ctx, 128)) for _ in cfg.target_kv_layer_ids]
         anchor_hidden = torch.randn(1, hidden) * 3
         bonus = torch.tensor([int(torch.randint(0, VOCAB, (1,)))])
         anchor = torch.tensor([ctx - 1])
-        mask = model.build_window_bool_mask(anchor.view(1, 1), ctx, k_blk)
+        if reader:
+            mask = model.build_layer_masks(anchor.view(1, 1), ctx, k_blk)
+        else:
+            mask = model.build_window_bool_mask(anchor.view(1, 1), ctx, k_blk)
         with torch.no_grad():
             tokens, _ = model.draft_greedy(
                 bonus, anchor_hidden, kv, anchor,

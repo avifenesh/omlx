@@ -260,3 +260,58 @@ def test_fused_pick_matches_quantized_matmul():
             ).reshape(-1).astype(mx.float32) + base
             assert float(mx.abs(scores - ref).max()) < 2e-2 * max(1.0, float(mx.abs(ref).max()))
             assert int(token.item()) == int(ids[mx.argmax(scores)].item())
+
+
+
+@pytest.fixture(scope="module", params=["reader", "reader_abl"])
+def reader_reference(request, tmp_path_factory):
+    return request.param, *_reference(tmp_path_factory, request.param)
+
+
+def _target_caches(k_all, v_all, sliding_flags, decode_tail=8):
+    """The target's own caches over the same K/V: rotating (2048) on local layers, plain on the global one.
+
+    The last positions go in one token at a time, so the rotating ring wraps as in decode."""
+    from mlx_lm.models.cache import KVCache, RotatingKVCache
+
+    caches = []
+    for k, v, sliding in zip(k_all, v_all, sliding_flags):
+        c = RotatingKVCache(max_size=2048) if sliding else KVCache()
+        n = k.shape[2]
+        head = max(1, n - decode_tail)
+        c.update_and_fetch(mx.array(k[:, :, :head]), mx.array(v[:, :, :head]))
+        for t in range(head, n):
+            c.update_and_fetch(mx.array(k[:, :, t : t + 1]), mx.array(v[:, :, t : t + 1]))
+        caches.append(c)
+    return caches
+
+
+@pytest.mark.parametrize("ctx", ["long", "short"])
+def test_glimmer_reader_matches_myron(reader_reference, ctx):
+    """The Glimmer reader read from the target's live caches (wrapped ring, whole global context) gives
+    Myron's draft (bool masks over the full K/V)."""
+    from omlx.speculative.dflash.glimmer_tether import target_read
+
+    case, out, ref = reader_reference
+    model = load_glimmer_tether_model(out / "ckpt", dtype=mx.float32)
+    cfg = model.config
+    embed, head = _target(ref)
+    k_all, v_all = ref[f"{ctx}.k"], ref[f"{ctx}.v"]
+    length = k_all.shape[3]
+    caches = _target_caches(k_all, v_all, [not cfg.layer_nope(i) for i in range(len(cfg.target_kv_layer_ids))])
+    k_blk = cfg.default_block_size
+    reads = [target_read(c, 0, cfg.layer_window(i), length, k_blk, cfg.query_pos_offset, cfg.target_head_dim**-0.5,
+                         mx.float32) for i, c in enumerate(caches)]
+    tokens, u, base, logits, scores, cand_ids = tether_draft(
+        model, embed_tokens=embed, lm_head=head, anchor_hidden=mx.array(ref[f"{ctx}.anchor_hidden"]),
+        bonus_id=mx.array(ref[f"{ctx}.bonus"]).astype(mx.int32), kv_pairs=reads,
+        anchor_pos=mx.array([length - 1], dtype=mx.int32), k_blk=k_blk, return_scores=True)
+    a, b = np.array(logits).reshape(k_blk, -1), ref[f"{ctx}.logits"].reshape(k_blk, -1)
+    cos = (a * b).sum(-1) / (np.linalg.norm(a, axis=-1) * np.linalg.norm(b, axis=-1))
+    rel = float(np.abs(np.array(base) - ref[f"{ctx}.base"]).max() / np.abs(ref[f"{ctx}.base"]).max())
+    ours, theirs = np.array(tokens)[0], ref[f"{ctx}.tokens"][0]
+    print(f"[{case}/{ctx}] logits cos min {cos.min():.7f} base_hidden_rel {rel:.2e} argmax {int((ours == theirs).sum())}/{len(theirs)}",
+          file=sys.stderr)
+    # fp32 sums over 2500 keys in a different order: relative error ~1e-4 on the base hidden.
+    assert cos.min() >= 0.999999 and rel < 5e-4
+    assert (ours == theirs).all()
