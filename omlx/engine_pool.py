@@ -477,6 +477,9 @@ class EnginePool:
         # LoRA adapter folders found in the model roots, by adapter id.
         self._lora_adapters: dict[str, str] = {}
         self._scheduler_config = scheduler_config or SchedulerConfig()
+        # The server's prefill chunk; a model's prefill_step_size setting
+        # overrides it while that model is loaded.
+        self._default_prefill_step_size = self._scheduler_config.prefill_step_size
         self._process_memory_enforcer: object | None = None  # Set by server
         self._get_final_ceiling: object | None = None  # Set by server
         self._get_admission_ceiling: object | None = None  # Set by server
@@ -682,7 +685,10 @@ class EnginePool:
         if (
             entry.config_model_type in SKIP_VISION_ENCODER_MODEL_TYPES
             and entry.text_only_size
-            and getattr(runtime_settings, "skip_vision_encoder", False)
+            and (
+                getattr(runtime_settings, "skip_vision_encoder", False)
+                or getattr(runtime_settings, "vision_encoder_on_demand", False)
+            )
         ):
             base = min(base, entry.text_only_size)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
@@ -1357,6 +1363,8 @@ class EnginePool:
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
         add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
+        add("vision_encoder_on_demand", bool(data.get("vision_encoder_on_demand", False)))
+        add("prefill_step_size", data.get("prefill_step_size"))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))
@@ -1539,6 +1547,7 @@ class EnginePool:
                     data.get("dflash_draft_quant_group_size", 64),
                 )
             add("dflash_draft_window_size", data.get("dflash_draft_window_size"))
+            add("dflash_draft_vocabulary", data.get("dflash_draft_vocabulary"))
             add("dflash_block_size", data.get("dflash_block_size"))
             add("dflash_verify_mode", data.get("dflash_verify_mode"))
 
@@ -4546,6 +4555,10 @@ class EnginePool:
             # right values when it builds `SchedulerConfig` internally.
             self._scheduler_config.model_name = model_id
             self._scheduler_config.model_path = entry.model_path
+            self._scheduler_config.prefill_step_size = int(
+                getattr(model_settings, "prefill_step_size", None)
+                or self._default_prefill_step_size
+            )
 
             # Native MTP forces LM-only dispatch even for VLM models. Vision
             # encoder weights are ignored because the patched mtp_forward only
@@ -4897,6 +4910,10 @@ class EnginePool:
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
                         ),
+                        vocabulary=getattr(
+                            model_settings, "dflash_draft_vocabulary", None
+                        )
+                        is not False,
                     )
 
                 loop = asyncio.get_running_loop()

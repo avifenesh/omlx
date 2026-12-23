@@ -2362,6 +2362,12 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_name,
                         **load_kwargs,
                     )
+                    if model_type == "muse_glimmer" and getattr(
+                        self._model_settings, "vision_encoder_on_demand", False
+                    ):
+                        from ..patches.muse_glimmer_loading import defer_vision
+
+                        defer_vision(loaded[0], self._model_name)
                     return loaded
 
         loop = asyncio.get_running_loop()

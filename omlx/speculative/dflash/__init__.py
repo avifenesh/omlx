@@ -277,6 +277,7 @@ def load_dflash_drafter(
     quant_group_size: int = 64,
     verify_mode: str | None = None,
     window_size: int | None = None,
+    vocabulary: bool = True,
 ) -> DFlashDrafter:
     """Load a DFlash checkpoint through mlx-vlm and bind it to ``target_model``.
 
@@ -284,6 +285,9 @@ def load_dflash_drafter(
     embeddings and lm_head the drafter borrows. ``window_size`` overrides the
     checkpoint's context window.
     """
+    if not vocabulary:
+        # Every loader below builds the draft vocabulary only from a tokenizer.
+        tokenizer = None
     tether_config = Path(path).expanduser() / "config.json"
     if tether_config.is_file():
         from .glimmer_native import is_glimmer_native_config, load_glimmer_native_drafter
@@ -419,12 +423,15 @@ def load_dflash_drafter(
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(
-        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
+        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s "
+        "window=%d vocabulary=%s",
         path,
         drafter.kind,
         block,
         drafter.adaptive,
         drafter.target_layer_ids,
+        drafter.window,
+        vocabulary is not None,
     )
     return drafter
 

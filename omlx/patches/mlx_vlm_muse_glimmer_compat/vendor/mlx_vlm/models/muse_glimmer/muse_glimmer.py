@@ -47,6 +47,10 @@ class Model(nn.Module):
         self.perception_emb_norm = RMSNormNoScale(config.text_config.rms_norm_eps)
 
     def _encode_image(self, pixel_values, image_grid_thw=None):
+        # oMLX: a vision encoder deferred at load reads its weights back now.
+        loader = getattr(self, "_vision_loader", None)
+        if loader is not None:
+            loader()
         if image_grid_thw is None:
             raise ValueError(
                 "image_grid_thw is required to encode Muse Glimmer images."

@@ -496,7 +496,12 @@ class ModelSettings:
         dflash_draft_quant_weight_bits: Quantization weight bits (2, 4, 8).
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
         dflash_draft_window_size: Context tokens the drafter attends to
-            (None = the draft checkpoint's sliding_window, else 2048).
+            (None = the draft checkpoint's sliding_window, else 2048). Its
+            per-request context ring scales with it.
+        dflash_draft_vocabulary: Score drafts over the head rows of the
+            scripts in use (None = True). The rows outside the first id range
+            are copied once (about 0.5 GB on Muse Glimmer); False scores the
+            whole head in place.
         dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
             at most 4 for a causal DFlash2 checkpoint).
         dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
@@ -657,6 +662,7 @@ class ModelSettings:
     dflash_draft_quant_group_size: Optional[int] = None  # 32, 64, 128
     # None uses the draft checkpoint's sliding_window.
     dflash_draft_window_size: Optional[int] = None
+    dflash_draft_vocabulary: Optional[bool] = None
     dflash_block_size: Optional[int] = None
     dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
 
@@ -713,6 +719,14 @@ class ModelSettings:
     trust_remote_code: bool = False
 
     skip_vision_encoder: bool = False
+    # Muse Glimmer: keep the vision encoder off the GPU until a request
+    # carries an image, then read it from the checkpoint (1.2 GB on the 24 GB
+    # build). Text requests run as with skip_vision_encoder; images still work.
+    vision_encoder_on_demand: bool = False
+    # Tokens per prefill chunk (None = the server's prefill step, 2048). A
+    # smaller chunk lowers the per-chunk attention and MLP scratch at long
+    # context.
+    prefill_step_size: Optional[int] = None
 
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
