@@ -4869,12 +4869,20 @@ class EnginePool:
                 drafter_entry = self._entries.get(drafter_id)
                 drafter_path = drafter_entry.model_path if drafter_entry else drafter_id
 
+                # The depth settings reach block drafters too: a fixed depth N verifies
+                # N drafts per cycle (block N+1, no adaptation); a max depth caps the block.
+                fixed_depth = getattr(model_settings, "mtp_fixed_depth", None)
+                max_depth = getattr(model_settings, "mtp_adaptive_max_depth", None)
+                depth_block = (int(fixed_depth) + 1) if fixed_depth else (
+                    (int(max_depth) + 1) if max_depth else None
+                )
+
                 def _load_dflash_sync(path: str = drafter_path):
                     return load_dflash_drafter(
                         path,
                         engine.prepare_dflash_target(),
                         tokenizer=engine.tokenizer,
-                        block_size=getattr(model_settings, "dflash_block_size", None),
+                        block_size=getattr(model_settings, "dflash_block_size", None) or depth_block,
                         quant_enabled=dflash_draft_quant_on(model_settings),
                         quant_bits=int(
                             getattr(model_settings, "dflash_draft_quant_weight_bits", 0)
@@ -4884,7 +4892,8 @@ class EnginePool:
                             getattr(model_settings, "dflash_draft_quant_group_size", 0)
                             or 64
                         ),
-                        verify_mode=getattr(model_settings, "dflash_verify_mode", None),
+                        verify_mode=getattr(model_settings, "dflash_verify_mode", None)
+                        or ("off" if fixed_depth else None),
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
                         ),
