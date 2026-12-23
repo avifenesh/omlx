@@ -59,6 +59,20 @@ class GlimmerNativeConfig:
     # checkpoint without these fields was trained on raw head logits.
     logit_multiplier: float | None = None
     logit_softcap: float | None = None
+    # Myron's own switch for the served map (output_multiplier, then the tanh softcap).
+    served_logits: bool = False
+    output_multiplier: float = 0.19611613513818404
+    final_logit_softcapping: float = 20.0
+    # Block-parallel drafting (Myron draft_mode "block"): the trunk runs once over the K slots, then an
+    # autoregressive slot head adds a delta per slot from the token drafted before it.
+    draft_mode: str = "sequential"
+    ar_head: bool = False
+    ar_dim: int = 1536
+    ar_layers: int = 2
+    ar_heads: int = 12
+    ar_cross: bool = False
+    two_pass: bool = False
+    conf_head: bool = False
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "GlimmerNativeConfig":
@@ -191,13 +205,15 @@ def _plus(y: mx.array, deltas: dict, name: str) -> mx.array:
 
 
 def _layer_pre(layer: Any, loras: "MirrorLoras", h: mx.array, pos: mx.array, sliding: bool):
-    """Norm, projections (with LoRA), QK-norm and RoPE of one draft row: returns (x, q, k, v)."""
+    """Norm, projections (with LoRA), QK-norm and RoPE of the draft rows h [1, L, C] at positions
+    pos .. pos+L-1: returns (x, q, k, v)."""
     at = layer.self_attn
+    n = h.shape[1]
     x = layer.input_layernorm(h)
     dl = _shared_lora(loras, ("q", "k", "v"), x)
-    q = _plus(at.q_proj(x), dl, "q").reshape(1, 1, at.n_heads, at.head_dim)
-    k = _plus(at.k_proj(x), dl, "k").reshape(1, 1, at.n_kv_heads, at.head_dim)
-    v = _plus(at.v_proj(x), dl, "v").reshape(1, 1, at.n_kv_heads, at.head_dim)
+    q = _plus(at.q_proj(x), dl, "q").reshape(1, n, at.n_heads, at.head_dim)
+    k = _plus(at.k_proj(x), dl, "k").reshape(1, n, at.n_kv_heads, at.head_dim)
+    v = _plus(at.v_proj(x), dl, "v").reshape(1, n, at.n_kv_heads, at.head_dim)
     q = (_qk_norm(at, q).astype(mx.float32) * at.qk_scale_factor).astype(v.dtype).transpose(0, 2, 1, 3)
     k = _qk_norm(at, k).transpose(0, 2, 1, 3)
     v = v.transpose(0, 2, 1, 3)
@@ -211,10 +227,10 @@ def _layer_pre(layer: Any, loras: "MirrorLoras", h: mx.array, pos: mx.array, sli
 
 
 def _layer_post(layer: Any, loras: "MirrorLoras", h: mx.array, x: mx.array, attended: mx.array) -> mx.array:
-    """Output gate and projection, residual, MLP (with LoRA) of one draft row."""
+    """Output gate and projection, residual, MLP (with LoRA) of the draft rows."""
     at = layer.self_attn
     lo = lambda n: getattr(loras, n, None)  # noqa: E731
-    o = attended.transpose(0, 2, 1, 3).reshape(1, 1, -1)
+    o = attended.transpose(0, 2, 1, 3).reshape(1, h.shape[1], -1)
     o = o * mx.sigmoid(_lin(at.gate_proj, lo("g"), x))
     o = _lin(at.o_proj, lo("o"), o)
     h = h + layer.post_attention_layernorm(o)
@@ -243,8 +259,12 @@ def _logit_map(cfg: GlimmerNativeConfig, text_model: Any) -> tuple[float, float 
     """(multiplier, softcap) of the draft distribution: the map the checkpoint was trained on (raw
     head logits when its config names none)."""
     del text_model
-    mult = cfg.logit_multiplier if cfg.logit_multiplier is not None else 1.0
-    return float(mult), (float(cfg.logit_softcap) if cfg.logit_softcap else None)
+    if cfg.logit_multiplier is not None or cfg.logit_softcap is not None:
+        mult = cfg.logit_multiplier if cfg.logit_multiplier is not None else 1.0
+        return float(mult), (float(cfg.logit_softcap) if cfg.logit_softcap else None)
+    if cfg.served_logits:
+        return float(cfg.output_multiplier), float(cfg.final_logit_softcapping)
+    return 1.0, None
 
 
 def native_draft(model: GlimmerNativeModel, text_model: Any, lm_head: Any, state: mx.array, bonus_id,
@@ -467,6 +487,11 @@ def load_glimmer_native_drafter(path: str, target_model: Any, *, tokenizer: Any 
     from . import resolve_verify_mode
     from .vocabulary import DraftVocabulary
 
+    if json.loads((Path(path) / "config.json").read_text()).get("draft_mode") == "block":
+        from .glimmer_native_block import load_glimmer_block_drafter
+
+        return load_glimmer_block_drafter(path, target_model, tokenizer=tokenizer, block_size=block_size,
+                                          verify_mode=verify_mode, **_unused)
     language_model = getattr(target_model, "language_model", target_model)
     model = load_glimmer_native_model(path)
     cfg = model.config
