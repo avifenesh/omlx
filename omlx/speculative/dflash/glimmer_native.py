@@ -55,8 +55,8 @@ class GlimmerNativeConfig:
     adapter_dim: int = 2048
     adapter_blocks: int = 2
     block_size: int = 8
-    # The served-logit map the drafter was trained against, softcap * tanh(multiplier * z / softcap);
-    # when absent, the target's own output multiplier and softcap.
+    # The logit map the drafter was trained against, softcap * tanh(multiplier * z / softcap); a
+    # checkpoint without these fields was trained on raw head logits.
     logit_multiplier: float | None = None
     logit_softcap: float | None = None
 
@@ -202,7 +202,7 @@ def _layer_pre(layer: Any, loras: "MirrorLoras", h: mx.array, pos: mx.array, sli
     k = _qk_norm(at, k).transpose(0, 2, 1, 3)
     v = v.transpose(0, 2, 1, 3)
     if sliding:
-        # The offset is a device scalar: a predraft's position is known only on the GPU.
+        # A device-scalar offset: the compiled step keeps one trace for every position.
         q = mx.fast.rope(q, at.rope.dims, traditional=at.rope.traditional, base=at.rope.base,
                          scale=at.rope.scale, offset=pos)
         k = mx.fast.rope(k, at.rope.dims, traditional=at.rope.traditional, base=at.rope.base,
@@ -225,39 +225,26 @@ def _layer_post(layer: Any, loras: "MirrorLoras", h: mx.array, x: mx.array, atte
 
 
 def mirror_layer(layer: Any, loras: "MirrorLoras", h: mx.array, pos, ctx_k: mx.array, ctx_v: mx.array,
-                 draft_k: list, draft_v: list, sliding: bool, ctx_mask: mx.array | None = None,
-                 pre=None, post=None) -> tuple[mx.array, mx.array, mx.array]:
+                 draft_k: list, draft_v: list, sliding: bool, pre=None, post=None) -> tuple[mx.array, mx.array, mx.array]:
     """One target decoder layer for one draft row (h [1, 1, C]) at absolute position pos.
 
-    Attends ctx K/V [1, Hkv, n, D] (the target's cache, RoPE'd at the true positions), restricted by
-    ctx_mask [n] (True = visible) when given, plus this cycle's draft K/V; returns (h_out, k, v)."""
+    Attends ctx K/V [1, Hkv, n, D] (the target's cache, RoPE'd at the true positions) plus this
+    cycle's draft K/V; returns (h_out, k, v)."""
     pos = pos if isinstance(pos, mx.array) else mx.array(pos, dtype=mx.int32)
     x, q, k, v = (pre or (lambda a, b: _layer_pre(layer, loras, a, b, sliding)))(h, pos)
     keys = mx.concatenate([ctx_k.astype(q.dtype), *draft_k, k], axis=2)
     values = mx.concatenate([ctx_v.astype(q.dtype), *draft_v, v], axis=2)
-    mask = None
-    if ctx_mask is not None:
-        mask = mx.concatenate([ctx_mask, mx.ones((len(draft_k) + 1,), dtype=mx.bool_)]).reshape(1, 1, 1, -1)
-    o = mx.fast.scaled_dot_product_attention(q, keys, values, scale=layer.self_attn.scale, mask=mask)
+    o = mx.fast.scaled_dot_product_attention(q, keys, values, scale=layer.self_attn.scale)
     h = (post or (lambda a, b, c: _layer_post(layer, loras, a, b, c)))(h, x, o)
     return h, k, v
 
 
-def _ctx_mask(pos: mx.array, anchor: mx.array, query: mx.array, sliding: bool, window: int) -> mx.array:
-    """Context columns a draft query at position query sees: committed (<= anchor) and, on a
-    sliding layer, inside its window (query - window + 1 .. query)."""
-    keep = (pos >= 0) & (pos <= anchor)
-    if sliding:
-        keep = keep & (pos >= query - (window - 1))
-    return keep
-
-
 def _logit_map(cfg: GlimmerNativeConfig, text_model: Any) -> tuple[float, float | None]:
-    """(multiplier, softcap) of the draft distribution: the checkpoint's, else the target's served map."""
-    args = getattr(text_model, "args", None)
-    mult = cfg.logit_multiplier if cfg.logit_multiplier is not None else getattr(args, "output_multiplier", 1.0)
-    cap = cfg.logit_softcap if cfg.logit_softcap is not None else getattr(args, "final_logit_softcapping", None)
-    return float(mult or 1.0), (float(cap) if cap else None)
+    """(multiplier, softcap) of the draft distribution: the map the checkpoint was trained on (raw
+    head logits when its config names none)."""
+    del text_model
+    mult = cfg.logit_multiplier if cfg.logit_multiplier is not None else 1.0
+    return float(mult), (float(cfg.logit_softcap) if cfg.logit_softcap else None)
 
 
 def native_draft(model: GlimmerNativeModel, text_model: Any, lm_head: Any, state: mx.array, bonus_id,
@@ -267,8 +254,8 @@ def native_draft(model: GlimmerNativeModel, text_model: Any, lm_head: Any, state
     """Draft k_blk tokens after the bonus.
 
     state: the target's layer-47 output at the anchor [1, C]; bonus_id and anchor_pos: ints or
-    device scalars; ctx[i]: (K, V) of mirror layer i, or (K, V, pos) with each column's absolute
-    position (-1 = empty), which is then masked to what each draft query may see. Greedy without a
+    device scalars; ctx[i]: (K, V) of mirror layer i in position order (read_mirror_ctx_ordered;
+    sliding layers: the window the first draft position sees). Greedy without a
     sampler; with one, each token is drawn from the draft distribution (the target's scaled and
     soft-capped head) and its q row is returned. Returns tokens, or (tokens, q rows) when sampling,
     or (tokens, finals) with return_hidden."""
@@ -289,18 +276,13 @@ def native_draft(model: GlimmerNativeModel, text_model: Any, lm_head: Any, state
         s = h
         p = anchor + d
         for i, (layer, loras) in enumerate(zip(layers, model.layers)):
-            entry = ctx[i]
-            ck, cv = entry[0], entry[1]
-            if len(entry) > 2:
-                mask = _ctx_mask(entry[2], anchor, p, cfg.sliding[i], W)
-            else:
-                mask = None
-                if cfg.sliding[i]:
-                    # the query at p sees real keys p-W+1 .. anchor: drop the oldest d-1 of the window
-                    n = ck.shape[2]
-                    keep = min(n, W - d)
-                    ck, cv = ck[:, :, n - keep :], cv[:, :, n - keep :]
-            h, k, v = mirror_layer(layer, loras, h, p, ck, cv, draft_k[i], draft_v[i], cfg.sliding[i], mask,
+            ck, cv = ctx[i]
+            if cfg.sliding[i]:
+                # the query at p sees real keys p-W+1 .. anchor: drop the oldest d-1 of the window
+                n = ck.shape[2]
+                keep = min(n, W - d)
+                ck, cv = ck[:, :, n - keep :], cv[:, :, n - keep :]
+            h, k, v = mirror_layer(layer, loras, h, p, ck, cv, draft_k[i], draft_v[i], cfg.sliding[i],
                                    pre=fns.get(("pre", i)), post=fns.get(("post", i)))
             draft_k[i].append(k)
             draft_v[i].append(v)
@@ -345,36 +327,29 @@ def _row_length(cache: Any) -> tuple[int, int]:
     return _row_extent(inner, 0)
 
 
-def read_mirror_ctx(cache: Any, sliding: bool, length: int, dtype) -> tuple[mx.array, mx.array, mx.array]:
-    """Every K/V column of mirror layer row 0 with its absolute position (-1: no token).
-
-    A rotating (sliding) cache is a ring: once it wraps, column order is not position order, so each
-    column's position comes from the write index; the draft queries' masks then keep exactly the
-    window each one sees. length is the row's committed+verified token count."""
+def read_mirror_ctx_ordered(cache: Any, sliding: bool, window: int, dtype) -> tuple[mx.array, mx.array]:
+    """Mirror layer row 0 K/V in position order, ending at the newest committed position: on a sliding
+    layer the newest window-1 positions (the window of the first draft query; native_draft drops the
+    oldest one per further depth), on the global layer every position. No mask is needed."""
     inner, raw_k, raw_v = _raw_kv(cache)
     if sliding and hasattr(inner, "max_size") and hasattr(inner, "_idx"):
         size = int(raw_k.shape[2]) if isinstance(raw_k, mx.array) else int(raw_k[0].shape[2])
         idx = int(inner._idx)
-        offset = inner.offset if isinstance(inner.offset, int) else int(getattr(inner, "_offset", length))
-        if hasattr(inner, "rotated"):
-            rotated = bool(inner.rotated)
-        else:
-            rotated = offset > size and idx < size
-        cols = mx.arange(size, dtype=mx.int32)
-        if rotated:
-            pos = mx.where(cols < idx, length - idx + cols, length - idx + cols - size)
-        else:
-            pos = mx.where(cols < idx, length - idx + cols, -1)
-        keys, values = _gather_kv(inner, raw_k, raw_v, 0, [(0, size)], dtype)
-        return keys, values, pos
-    start, end = _row_extent(inner, 0)
-    keys, values = _gather_kv(inner, raw_k, raw_v, 0, [(start, end)], dtype)
-    pos = mx.arange(end - start, dtype=mx.int32)
-    return keys, values, pos
+        offset = inner.offset if isinstance(inner.offset, int) else int(getattr(inner, "_offset", idx))
+        rotated = bool(inner.rotated) if hasattr(inner, "rotated") else (offset > size and idx < size)
+        # A ring that wrapped holds the oldest positions from the write index on.
+        spans = [(a, b) for a, b in ([(idx, size), (0, idx)] if rotated else [(0, idx)]) if b > a]
+    else:
+        start, end = _row_extent(inner, 0)
+        spans = [(start, end)]
+    keys, values = _gather_kv(inner, raw_k, raw_v, 0, spans, dtype)
+    if sliding and keys.shape[2] > window - 1:
+        keys, values = keys[:, :, -(window - 1) :], values[:, :, -(window - 1) :]
+    return keys, values
 
 
 class GlimmerNativeDrafter(GlimmerTetherDrafter):
-    """oMLX block drafter over the Glimmer-native Tether (single row; predrafts behind the verify)."""
+    """oMLX block drafter over the Glimmer-native Tether (single row, drafted after the commit)."""
 
     def __init__(self, model: GlimmerNativeModel, target_language_model: Any, *, block_size: int, source_path: str,
                  adaptive: bool = True):
@@ -430,9 +405,11 @@ class GlimmerNativeDrafter(GlimmerTetherDrafter):
         start, end = _row_length(caches[self._global_layer])
         return end - start
 
-    def _ctx(self, caches, length: int):
+    def _ctx_ordered(self, caches):
+        """Context in position order for a draft whose anchor is the newest committed position."""
         cfg = self.native.config
-        return [read_mirror_ctx(caches[l_idx], sl, length, mx.bfloat16) for l_idx, sl in zip(cfg.mirror_layers, cfg.sliding)]
+        return [read_mirror_ctx_ordered(caches[l_idx], sl, cfg.sliding_window, mx.bfloat16)
+                for l_idx, sl in zip(cfg.mirror_layers, cfg.sliding)]
 
     def _sampler(self, gen_batch, state):
         from ...patches.mlx_lm_mtp import batch_generator as bg
@@ -454,7 +431,7 @@ class GlimmerNativeDrafter(GlimmerTetherDrafter):
         length = self._length(caches)
         return native_draft(self.native, self.language_model.model, self.language_model.lm_head,
                             anchor_hidden.reshape(1, -1), bonus_id.reshape(-1)[-1:], max(0, length - 1),
-                            self._ctx(caches, length), k_blk, vocabulary=self.vocabulary, head_rows=head_rows,
+                            self._ctx_ordered(caches), k_blk, vocabulary=self.vocabulary, head_rows=head_rows,
                             compiled=self._fns(), vocab_size=self._vocab)
 
     def _commit_native(self, state, tokens, accepts) -> None:
@@ -474,39 +451,15 @@ class GlimmerNativeDrafter(GlimmerTetherDrafter):
             caches = gen_batch.prompt_cache
             length = self._length(caches)
             tokens, accepts = self._run(gen_batch, state, hidden, committed.reshape(-1)[-1:], max(0, length - 1),
-                                        self._ctx(caches, length), self._proposal_count(state))
+                                        self._ctx_ordered(caches), self._proposal_count(state))
             self._commit_native(state, tokens, accepts)
             mx.async_eval(state.drafts, *accepts)
 
     def predraft_batch(self, items) -> bool:
-        """Draft the next block behind the verify: the commit count and the anchor token are device
-        values, so the anchor's state row, its position and the context masks stay on the GPU."""
+        # Drafting behind the verify measured slower live (the draft is GPU-bound: four target layers
+        # per step), so the block is drafted after the commit.
         self._predraft = None
-        if len(items) != 1:
-            return False
-        gen_batch, state, captured, count, anchor_tok = items[0]
-        self._state_batch[state.uid] = gen_batch
-        if not captured:
-            return False
-        rows = captured[-1]  # (1, k + 1, C): layer-47 output of every verify row
-        n_rows = int(rows.shape[1])
-        caches = gen_batch.prompt_cache
-        length = self._length(caches)  # holds every verify row
-        count = count.reshape(1).astype(mx.int32)
-        anchor = (length - n_rows - 1) + count
-        hidden = mx.take(rows[0], count - 1, axis=0)
-        tokens, accepts = self._run(gen_batch, state, hidden, anchor_tok.reshape(1), anchor,
-                                    self._ctx(caches, length), self._proposal_count(state))
-        mx.async_eval(tokens, *accepts)
-        self._predraft = (state.uid, tokens, accepts, hidden)
-        return True
-
-    def adopt_predraft_batch(self, states, counts) -> None:
-        pre, self._predraft = self._predraft, None
-        if pre is None or len(states) != 1 or pre[0] != states[0].uid:
-            raise RuntimeError("Glimmer-native predraft does not match the drafting row")
-        self._last_hidden[states[0].uid] = pre[3]
-        self._commit_native(states[0], pre[1], pre[2])
+        return False
 
 
 def load_glimmer_native_drafter(path: str, target_model: Any, *, tokenizer: Any = None, block_size: int | None = None,
