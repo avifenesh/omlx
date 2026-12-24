@@ -86,6 +86,15 @@ class GlimmerTetherConfig:
     # Draft slot s queries at anchor + query_pos_offset + s.
     query_pos_offset: int = 0
     use_token_feedback: bool = True
+    # A second Glimmer reader per draft layer, read before the main one (Nemotron stage-A "SSM reader" analog):
+    # aux_kv_layer_ids[i] with the local window aux_kv_windows[i]. Stage C/D checkpoints drop it.
+    aux_kv_layer_ids: tuple[int, ...] = ()
+    aux_kv_windows: tuple[int, ...] = ()
+    # Dual-state output: pre_head_norm(anchor_hidden + out_proj(final_norm(h))) under use_anchor_residual.
+    residual_output_norm: bool = False
+    # Token-feedback cell input: state_norm(state) (True) or the raw state (False, the dual_state reference).
+    # Absent: raw with a clamped feedback gate, normed otherwise (the checkpoints written before the flag).
+    feedback_norm_state_input: bool | None = None
     # Features this runtime does not implement; a checkpoint that sets them is refused.
     use_gdn_state_readout: bool = False
     use_trilinear_selector: bool = False
@@ -102,6 +111,9 @@ class GlimmerTetherConfig:
             merged["target_kv_nope"] = tuple(bool(x) for x in merged["target_kv_nope"])
         if "target_kv_windows" in merged:
             merged["target_kv_windows"] = tuple(int(x) for x in merged["target_kv_windows"])
+        for key in ("aux_kv_layer_ids", "aux_kv_windows"):
+            if key in merged:
+                merged[key] = tuple(int(x) for x in merged[key])
         cfg = cls(**merged)
         cfg.validate()
         return cfg
@@ -109,11 +121,17 @@ class GlimmerTetherConfig:
     def validate(self) -> None:
         unsupported = [
             name
-            for name in ("use_gdn_state_readout", "use_trilinear_selector", "use_ple_ngram", "use_anchor_residual")
+            for name in ("use_gdn_state_readout", "use_trilinear_selector", "use_ple_ngram")
             if getattr(self, name)
         ]
-        if self.tether_version < 2 or self.hc_count != 1:
+        if self.tether_version < 1 or self.hc_count != 1:
             unsupported.append(f"tether_version={self.tether_version} hc_count={self.hc_count}")
+        if self.use_anchor_residual and self.tether_version != 1:
+            unsupported.append("use_anchor_residual outside tether_version 1")
+        if self.aux_kv_layer_ids and self.cross_reader != "glimmer":
+            unsupported.append("aux_kv_layer_ids without the glimmer reader")
+        if self.tether_version == 1 and self.cross_reader != "glimmer":
+            unsupported.append("tether_version 1 without the glimmer reader")
         if unsupported:
             raise ValueError(f"Glimmer Tether runtime does not support: {', '.join(unsupported)}")
 
@@ -122,6 +140,15 @@ class GlimmerTetherConfig:
 
     def layer_window(self, index: int) -> int:
         return int(self.target_kv_windows[index]) if index < len(self.target_kv_windows) else int(self.kv_window_size)
+
+    def aux_window(self, index: int) -> int:
+        return int(self.aux_kv_windows[index]) if index < len(self.aux_kv_windows) else 2048
+
+    @property
+    def feedback_normed_state(self) -> bool:
+        if self.feedback_norm_state_input is None:
+            return not self.clamp_feedback_gate
+        return bool(self.feedback_norm_state_input)
 
 
 def is_glimmer_tether_config(config: dict[str, Any]) -> bool:
@@ -348,6 +375,7 @@ class TokenFeedbackCell(nn.Module):
         self.state_norm = ZeroCenteredRMSNorm(self.eff_dim, cfg.rms_norm_eps)
         self.out_proj = nn.Linear(self.eff_dim, cfg.hidden_size, bias=False)
         self.gate = mx.full((cfg.hidden_size,), 0.5)
+        self.normed_state = cfg.feedback_normed_state
 
     def project_u(self, u: mx.array) -> mx.array:
         normed = self.u_norm(u)
@@ -355,7 +383,7 @@ class TokenFeedbackCell(nn.Module):
 
     def step(self, u_feat, prev_tok_emb, state):
         t_feat = self.tok_proj(prev_tok_emb)
-        s_in = state if self.clamp_gate else self.state_norm(state)
+        s_in = self.state_norm(state) if self.normed_state else state
         g, up = mx.split(self.gate_up(mx.concatenate([u_feat, t_feat, s_in], axis=-1)), 2, axis=-1)
         state = state + self.state_proj(nn.silu(g) * up)
         gate = mx.tanh(self.gate) if self.clamp_gate else self.gate
@@ -367,6 +395,8 @@ class TetherLayer(nn.Module):
         super().__init__()
         if cfg.cross_reader == "glimmer":
             self.ctx_attn = GlimmerKvRead(cfg, cfg.layer_nope(index))
+            if index < len(cfg.aux_kv_layer_ids):
+                self.aux_attn = GlimmerKvRead(cfg, False)
         else:
             self.ctx_attn = TargetKvCrossAttention(cfg, cfg.layer_nope(index))
         self.blk_attn = BlockSelfAttention(cfg)
@@ -416,18 +446,26 @@ class GlimmerTetherModel(nn.Module):
         self.config = cfg
         d = cfg.d_draft
         self.enorm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.hc_norm = PerStreamZeroCenteredRMSNorm(cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
-        self.hc_proj = nn.Linear(cfg.hc_count * cfg.hidden_size, 2 * d, bias=False)
-        self.tok_in_proj = nn.Linear(cfg.hidden_size, d, bias=False)
-        self.slot_hc_gate = mx.ones((cfg.max_block_size, d))
-        self.slot_ctx_bias = mx.zeros((cfg.max_block_size, d))
-        self.slot_ctx_scale = mx.full((cfg.max_block_size, d), 0.5)
-        self.slot_bonus_gate = mx.ones((cfg.max_block_size, d))
+        if cfg.tether_version == 1:
+            # Input: in_proj(cat(enorm(slot token), hnorm(anchor hidden))) + slot embedding; slot 0's token
+            # is the bonus token, later slots carry a learned mask embedding.
+            self.hnorm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+            self.in_proj = nn.Linear(2 * cfg.hidden_size, d, bias=False)
+            self.mask_embeddings = mx.zeros((cfg.max_block_size, cfg.hidden_size))
+        else:
+            self.hc_norm = PerStreamZeroCenteredRMSNorm(cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
+            self.hc_proj = nn.Linear(cfg.hc_count * cfg.hidden_size, 2 * d, bias=False)
+            self.tok_in_proj = nn.Linear(cfg.hidden_size, d, bias=False)
+            self.slot_hc_gate = mx.ones((cfg.max_block_size, d))
+            self.slot_ctx_bias = mx.zeros((cfg.max_block_size, d))
+            self.slot_ctx_scale = mx.full((cfg.max_block_size, d), 0.5)
+            self.slot_bonus_gate = mx.ones((cfg.max_block_size, d))
         self.slot_embeddings = mx.zeros((cfg.max_block_size, d))
         self.layers = [TetherLayer(cfg, i) for i in range(cfg.num_draft_layers)]
         self.final_norm = ZeroCenteredRMSNorm(d, cfg.rms_norm_eps)
         self.out_proj = nn.Linear(d, cfg.hidden_size, bias=False)
-        self.pre_head_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        if not cfg.use_anchor_residual or cfg.residual_output_norm:
+            self.pre_head_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         if cfg.use_token_feedback:
             self.token_feedback = TokenFeedbackCell(cfg)
         # Not a module child: compiled functions stay out of the parameter tree.
@@ -466,6 +504,16 @@ class GlimmerTetherModel(nn.Module):
 
     def _encode(self, bonus_emb, anchor_hidden, k_blk):
         dt = self.dtype
+        if self.config.tether_version == 1:
+            bonus = bonus_emb.astype(dt)[:, None]
+            if k_blk > 1:
+                masks = mx.broadcast_to(self.mask_embeddings[1:k_blk][None], (bonus.shape[0], k_blk - 1, bonus.shape[-1]))
+                slot_tokens = mx.concatenate([bonus, masks.astype(dt)], axis=1)
+            else:
+                slot_tokens = bonus
+            anchor = mx.broadcast_to(self.hnorm(anchor_hidden.astype(dt))[:, None], slot_tokens.shape)
+            h = self.in_proj(mx.concatenate([self.enorm(slot_tokens), anchor], axis=-1))
+            return h + self.slot_embeddings[:k_blk]
         hc_val, hc_ctx = mx.split(self.hc_proj(self.hc_norm(anchor_hidden.astype(dt))), 2, axis=-1)
         b_feat = self.tok_in_proj(self.enorm(bonus_emb.astype(dt)))
         return (
@@ -486,7 +534,7 @@ class GlimmerTetherModel(nn.Module):
         dt = self.dtype
         h = self._fn(f"encode{k_blk}", lambda: lambda e, a: self._encode(e, a, k_blk))(bonus_emb, anchor_hidden)
         if self.config.cross_reader == "glimmer":
-            return self._reader_features(h, kv_pairs, anchor_pos, k_blk)
+            return self._reader_features(h, kv_pairs, anchor_pos, k_blk, anchor_hidden)
         cos_sin = self.rope_cos_sin(anchor_pos, k_blk, dt)
         for i, layer in enumerate(self.layers):
             attn = layer.ctx_attn
@@ -503,17 +551,34 @@ class GlimmerTetherModel(nn.Module):
         tail = self._fn("tail", lambda: lambda x: self.pre_head_norm(self.out_proj(self.final_norm(x))))
         return h, tail(h)
 
-    def _reader_features(self, h, reads, anchor_pos, k_blk):
-        """Layers with the Glimmer reader: reads[i] attends the target's cache of layer i."""
+    def _base_hidden(self, h, anchor_hidden):
+        projected = self.out_proj(self.final_norm(h))
+        if not self.config.use_anchor_residual:
+            return self.pre_head_norm(projected)
+        base = anchor_hidden.astype(projected.dtype)[:, None] + projected
+        return self.pre_head_norm(base) if self.config.residual_output_norm else base
+
+    def _reader_features(self, h, reads, anchor_pos, k_blk, anchor_hidden=None):
+        """Layers with the Glimmer reader: reads[i] attends the target's cache of layer i; an auxiliary
+        reader of layer i reads reads[n_main + i] first."""
         qpos0 = (anchor_pos.reshape(()) + int(self.config.query_pos_offset)).astype(mx.int32)
+        n_main = len(self.config.target_kv_layer_ids)
         for i, layer in enumerate(self.layers):
+            if "aux_attn" in layer:
+                aux = layer.aux_attn
+                x = self._fn(f"an{i}", lambda aux=aux: lambda a: aux.pre_norm(a))(h)
+                q = self._fn(f"aq{i}", lambda aux=aux: lambda a, p: aux.query(a, p))(x, qpos0)
+                o = reads[n_main + i](q)
+                h = self._fn(f"ar{i}", lambda aux=aux: lambda a, xx, oo: a + aux.finish(xx, oo))(h, x, o)
             attn = layer.ctx_attn
             x = self._fn(f"rn{i}", lambda attn=attn: lambda a: attn.pre_norm(a))(h)
             q = self._fn(f"rq{i}", lambda attn=attn: lambda a, p: attn.query(a, p))(x, qpos0)
             o = reads[i](q)
             h = self._fn(f"rr{i}", lambda layer=layer: lambda a, xx, oo: layer._block_and_mlp(a + layer.ctx_attn.finish(xx, oo)))(h, x, o)
-        tail = self._fn("tail", lambda: lambda x: self.pre_head_norm(self.out_proj(self.final_norm(x))))
-        return h, tail(h)
+        if anchor_hidden is None:
+            anchor_hidden = mx.zeros((h.shape[0], self.config.hidden_size), dtype=h.dtype)
+        tail = self._fn("tail", lambda: lambda x, a: self._base_hidden(x, a))
+        return h, tail(h, anchor_hidden)
 
     def forward_features(self, bonus_emb, anchor_hidden, kv_pairs, anchor_pos, k_blk, masks=None):
         """`bonus_emb, anchor_hidden: [B, H]` -> `(u_slots [B, K, d], base_hidden [B, K, H])`."""
@@ -913,7 +978,7 @@ class GlimmerTetherDrafter:
         text = target_language_model.model
         n_layers = len(text.layers)
         cfg = model.config
-        if max(cfg.target_kv_layer_ids) >= n_layers:
+        if max((*cfg.target_kv_layer_ids, *cfg.aux_kv_layer_ids)) >= n_layers:
             raise ValueError(f"Tether reads target layers {cfg.target_kv_layer_ids}, target has {n_layers}")
         hidden = int(getattr(getattr(target_language_model, "args", None), "hidden_size", cfg.hidden_size))
         if hidden != cfg.hidden_size:
@@ -1107,6 +1172,8 @@ class GlimmerTetherDrafter:
             scale = cfg.target_head_dim**-0.5
             reads = [target_read(caches[l_idx], row, cfg.layer_window(i), length, k_blk, int(cfg.query_pos_offset),
                                  scale, dt) for i, l_idx in enumerate(self.kv_layer_ids)]
+            reads += [target_read(caches[l_idx], row, cfg.aux_window(i), length, k_blk, int(cfg.query_pos_offset),
+                                  scale, dt) for i, l_idx in enumerate(cfg.aux_kv_layer_ids)]
             anchor_pos = mx.array([max(0, length - 1)], dtype=mx.int32)
             return self._draft(anchor_hidden, bonus_id.reshape(1).astype(mx.int32), reads, anchor_pos, k_blk,
                                head_rows=head_rows)

@@ -44,7 +44,7 @@ def _cpu():
 
 
 def _reference(tmp_path_factory, case):
-    out = tmp_path_factory.mktemp(f"tether-{case}")
+    out = tmp_path_factory.mktemp(f"tether-{case.replace('/', '_').replace('=', '_')[-40:]}")
     script = Path(__file__).with_name("glimmer_tether_reference.py")
     env = {**os.environ, "PYTHONPATH": MYRON_SRC}
     subprocess.run([MYRON_PY, str(script), str(out), case], check=True, env=env)
@@ -263,7 +263,11 @@ def test_fused_pick_matches_quantized_matmul():
 
 
 
-@pytest.fixture(scope="module", params=["reader", "reader_abl"])
+# Trained checkpoints to check as well: OMLX_TETHER_CKPTS=dir1,dir2 (Myron loads the same directory).
+_TRAINED = [f"ckpt={p}" for p in os.environ.get("OMLX_TETHER_CKPTS", "").split(",") if p]
+
+
+@pytest.fixture(scope="module", params=["reader", "reader_abl", "v1_aux", "v1_raw", "v1_norm", *_TRAINED])
 def reader_reference(request, tmp_path_factory):
     return request.param, *_reference(tmp_path_factory, request.param)
 
@@ -298,10 +302,13 @@ def test_glimmer_reader_matches_myron(reader_reference, ctx):
     embed, head = _target(ref)
     k_all, v_all = ref[f"{ctx}.k"], ref[f"{ctx}.v"]
     length = k_all.shape[3]
-    caches = _target_caches(k_all, v_all, [not cfg.layer_nope(i) for i in range(len(cfg.target_kv_layer_ids))])
+    n_main = len(cfg.target_kv_layer_ids)
+    sliding = [not cfg.layer_nope(i) for i in range(n_main)] + [True] * len(cfg.aux_kv_layer_ids)
+    windows = [cfg.layer_window(i) for i in range(n_main)] + [cfg.aux_window(i) for i in range(len(cfg.aux_kv_layer_ids))]
+    caches = _target_caches(k_all, v_all, sliding)
     k_blk = cfg.default_block_size
-    reads = [target_read(c, 0, cfg.layer_window(i), length, k_blk, cfg.query_pos_offset, cfg.target_head_dim**-0.5,
-                         mx.float32) for i, c in enumerate(caches)]
+    reads = [target_read(c, 0, w, length, k_blk, cfg.query_pos_offset, cfg.target_head_dim**-0.5, mx.float32)
+             for c, w in zip(caches, windows)]
     tokens, u, base, logits, scores, cand_ids = tether_draft(
         model, embed_tokens=embed, lm_head=head, anchor_hidden=mx.array(ref[f"{ctx}.anchor_hidden"]),
         bonus_id=mx.array(ref[f"{ctx}.bonus"]).astype(mx.int32), kv_pairs=reads,
@@ -315,3 +322,11 @@ def test_glimmer_reader_matches_myron(reader_reference, ctx):
     # fp32 sums over 2500 keys in a different order: relative error ~1e-4 on the base hidden.
     assert cos.min() >= 0.999999 and rel < 5e-4
     assert (ours == theirs).all()
+    # Token feedback: the reranked shortlist scores, per candidate id.
+    ref_ids, ref_scores = ref[f"{ctx}.cand_ids"], ref[f"{ctx}.scores"]
+    assert len(scores) == ref_ids.shape[1]
+    for s in range(len(scores)):
+        mine = dict(zip(np.array(cand_ids[s])[0].tolist(), np.array(scores[s])[0].tolist()))
+        theirs_s = dict(zip(ref_ids[0, s].tolist(), ref_scores[0, s].tolist()))
+        assert set(mine) == set(theirs_s), f"slot {s} candidate sets differ"
+        assert max(abs(mine[t] - theirs_s[t]) for t in mine) < 1e-3 * max(1.0, max(abs(v) for v in theirs_s.values()))
