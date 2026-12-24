@@ -51,6 +51,9 @@ def _trained(out: Path, src: Path):
     from safetensors.torch import load_file
 
     cfg = Qwen4TetherConfig.from_pretrained(src)
+    if "feedback_norm_state_input" not in json.loads((src / "config.json").read_text()):
+        # Written before the flag: the reference C/D runs trained the cell on its raw state (clamped gate).
+        cfg.feedback_norm_state_input = not cfg.clamp_feedback_gate
     model = Qwen4TetherModel(cfg).float().eval()
     state = {k: v.float() for k, v in load_file(str(src / "model.safetensors")).items()}
     missing, unexpected = model.load_state_dict(state, strict=False)
