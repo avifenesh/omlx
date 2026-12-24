@@ -1168,7 +1168,7 @@ def _pad_rows(mx, x2, m: int):
 
 
 def vk_qmm(x2, w_q, scales, biases, *, bits: int, group_size: int):
-    """Verify-shape qmm: (M, K) x (N, K)^T -> (M, N), M in 2..6.
+    """Verify-shape qmm: (M, K) x (N, K)^T -> (M, N), M in 2..7.
 
     Rows are padded up to the kernel's M template. split-K for regular
     shapes, msg tile for huge N (lm_head).
@@ -1178,7 +1178,7 @@ def vk_qmm(x2, w_q, scales, biases, *, bits: int, group_size: int):
     M = int(x2.shape[0])
     K = int(x2.shape[1])
     N = int(w_q.shape[0])
-    m = 4 if M <= 4 else 6
+    m = 4 if M <= 4 else 6 if M <= 6 else 7
 
     if N >= 100000 and N % (4 * _MSG_NSG) == 0:
         xm, M0 = _pad_rows(mx, x2, m)
@@ -1195,7 +1195,7 @@ def vk_qmm(x2, w_q, scales, biases, *, bits: int, group_size: int):
         return y[:M0, :] if M0 < m else y
 
     # Small M gets a dedicated template (fewer wasted accumulators).
-    m = max(2, min(6, M))
+    m = max(2, min(7, M))
     xm, M0 = _pad_rows(mx, x2, m)
     k_parts = 2 if N >= 4096 else 4
     kernel = _build_ksplit_kernel(m, bits, group_size, x2.dtype, k_parts=k_parts)
@@ -1795,6 +1795,16 @@ def _timed_route(layer, x2, rows: int, K: int, N: int):
     if key in _TIMED_ROUTES:
         return _TIMED_ROUTES[key]
     bits, gs, dtype = int(layer.bits), int(layer.group_size), x2.dtype
+    if (
+        3 <= rows <= 7
+        and N % 4 == 0
+        and vk_eligible(min(rows, 6), K, max(N, _MIN_ROUTE_N), bits, gs, dtype)
+    ):
+        # Split-K for every projection, small outputs included: inside the verify
+        # forward it beats the per-shape winners of a standalone timing (VM GPU,
+        # Glimmer 1.5, 3-6 rows: 128 ms against 131-151 ms for the whole forward).
+        _TIMED_ROUTES[key] = "vk"
+        return "vk"
     routes = [None]
     if rows <= 6 and vk_eligible(rows, K, N, bits, gs, dtype):
         routes.append("vk")

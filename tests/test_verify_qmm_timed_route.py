@@ -56,3 +56,17 @@ def test_tuned_gpu_keeps_the_fixed_routes(monkeypatch):
     finally:
         vq.set_verify_qmm_armed(False)
     assert vq._TIMED_ROUTES == {}
+
+
+@pytest.mark.parametrize("K,N", [(2048, 256), (2048, 4096), (4096, 2048), (2048, 131072)])
+def test_split_k_serves_seven_rows(K, N):
+    layer = _layer(K, N)
+    x = (mx.random.normal((7, K)) * 0.5).astype(mx.bfloat16)
+    stock = mx.quantized_matmul(
+        x, layer.weight, layer.scales, layer.biases, transpose=True, group_size=64, bits=4
+    )
+    out = vq.vk_qmm(x, layer.weight, layer.scales, layer.biases, bits=4, group_size=64)
+    assert out.shape == (7, N)
+    assert mx.allclose(
+        out.astype(mx.float32), stock.astype(mx.float32), rtol=5e-2, atol=5e-2
+    ).item()

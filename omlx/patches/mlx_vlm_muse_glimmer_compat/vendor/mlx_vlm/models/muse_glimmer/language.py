@@ -22,7 +22,8 @@ from ..cache import (
 from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.rope_utils import initialize_rope
 
-from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention, span_simd
+from omlx.utils.gpu_timing import faster_on_this_gpu
 from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
@@ -95,6 +96,49 @@ def _attention_sdpa(
         rows = whole if plain else tuple(mask)
         spans = span_attention.query_spans(rows, queries.shape[2], sliding_window)
         return span_attention.span_attention(queries, keys, values, scale, spans)
+    if (
+        (isinstance(mask, list) or plain)
+        and queries.shape[2] > 2
+        and isinstance(keys, mx.array)
+        and span_simd.fits(queries, keys)
+    ):
+        # No tensor unit: the simdgroup span kernel, where one timing on this
+        # GPU finds it faster than the fused SDPA. One verdict serves every row
+        # count from three up (two rows still fit MLX's vector kernel), so a
+        # verify's rows keep the arithmetic of any such split of them.
+        whole = ((0, keys.shape[2]),) * queries.shape[0]
+        rows = whole if plain else tuple(mask)
+        spans = span_attention.query_spans(rows, queries.shape[2], sliding_window)
+        fallback = lambda: _attention_sdpa_fused(
+            queries, keys, values, cache=cache, scale=scale, mask=mask,
+            sliding_window=sliding_window,
+        )
+        key = ("glimmer_span_simd", keys.shape[2].bit_length(), sliding_window, plain)
+        if faster_on_this_gpu(
+            key, lambda: span_simd.span_attention(queries, keys, values, scale, spans),
+            fallback,
+        ):
+            return span_simd.span_attention(queries, keys, values, scale, spans)
+        return fallback()
+    return _attention_sdpa_fused(
+        queries, keys, values, cache=cache, scale=scale, mask=mask,
+        sliding_window=sliding_window,
+    )
+
+
+def _attention_sdpa_fused(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    *,
+    cache: Optional[Any],
+    scale: float,
+    mask: Optional[mx.array],
+    sliding_window: Optional[int],
+) -> mx.array:
+    plain = isinstance(keys, mx.array) and (
+        isinstance(mask, str) or (sliding_window and mask is None)
+    )
     if isinstance(mask, list):
         rows = [
             _causal_sdpa(
