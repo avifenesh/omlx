@@ -22,7 +22,10 @@ from omlx.request import TokenLogprob
 logger = logging.getLogger(__name__)
 _preflight_logger = logging.getLogger("omlx.engine.preflight")
 
-_PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S = 4.0
+# The wait ends as soon as cleanup settles; it only delays a would-be rejection.
+# A finished 260K request's cache store took over 4 s on the 24 GB VM, and the
+# next request on the same prompt then got a false 400.
+_PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S = 120.0
 _PREFLIGHT_CLEANUP_POLL_INTERVAL_S = 0.05
 
 # Per-process record of (engine_class_name, method) pairs that have
