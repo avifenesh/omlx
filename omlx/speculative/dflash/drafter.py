@@ -749,6 +749,7 @@ class DFlashDrafter:
             tokens=list(tokens[:end]),
             context=context,
             end=end,
+            dtype=context.dtype,
         )
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)
