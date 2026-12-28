@@ -1139,6 +1139,67 @@ def test_draft_vocabulary_scores_the_selected_rows_of_the_head(monkeypatch):
     assert mx.all(capped[..., rows.rows :] == -float("inf")).item()
 
 
+@pytest.mark.parametrize("padding", [0, 512])
+def test_draft_vocabulary_does_not_copy_a_large_leading_group(monkeypatch, padding):
+    # Latin spans most of this head, but never forms one dense range.
+    scripts = ["latin", "greek", "latin", "hebrew", "latin"] * 12000
+    first_added = len(scripts)
+    scripts += [None] * 96
+    head = nn.QuantizedLinear(
+        128, len(scripts) + padding, bias=False, group_size=64, bits=4
+    )
+    mx.eval(head.parameters())
+    vocab = vocabulary.DraftVocabulary(
+        head, *vocabulary.plan_segments(scripts, first_added)
+    )
+    hidden = mx.random.normal((1, 4, 128))
+    limit = vocabulary._GROUP_MAX_ROWS
+    take = mx.take
+
+    def trace(a, indices, axis=None, **kwargs):
+        if axis == 0 and a.ndim == 2 and a.shape[0] == head.weight.shape[0]:
+            assert indices.size <= limit
+        return take(a, indices, axis=axis, **kwargs)
+
+    monkeypatch.setattr(mx, "take", trace)
+    rows = vocab.select([[0, 2], [4]])
+    assert limit < rows.rows < len(scripts)
+    assert int(rows.ids[: rows.rows].max().item()) == len(scripts) - 1
+    assert vocab.select([[4]]) is rows
+    assert vocab.select([[0, 1, 3]]) is None
+    logits = vocab.logits(hidden, rows, 2.0, softcap=3.0)
+    expected = mx.tanh(head(hidden)[..., rows.ids[: rows.rows]] * 2.0 / 3.0) * 3.0
+    assert mx.allclose(logits[..., : rows.rows], expected, atol=1e-4)
+    assert rows.pad and mx.all(logits[..., rows.rows :] == -float("inf")).item()
+
+
+def test_draft_vocabulary_uses_indexed_projection_for_complete_tiles(monkeypatch):
+    scripts = ["latin", "arabic", "latin"] * 20032
+    head = nn.QuantizedLinear(128, len(scripts), bias=False, group_size=64, bits=4)
+    vocab = vocabulary.DraftVocabulary(
+        head, *vocabulary.plan_segments(scripts, len(scripts))
+    )
+    hidden = mx.random.normal((1, 7, 128))
+    calls = []
+
+    def project(x, projection, ids):
+        calls.append(ids.size)
+        return mx.take(projection(x), ids, axis=-1)
+
+    monkeypatch.setattr(
+        vocabulary.matrix_rows_qmm, "indexed_logits", project, raising=False
+    )
+    selection = vocab.select([[0, 2]])
+    logits = vocab.logits(hidden, selection)
+    assert calls == [40064]
+    assert selection.rows == 40064
+    assert mx.array_equal(
+        logits[..., : selection.rows],
+        head(hidden)[..., selection.ids[: selection.rows]],
+    ).item()
+    assert mx.all(logits[..., selection.rows :] == -float("inf")).item()
+
+
 def test_draft_vocabulary_leaves_padded_head_rows_unscored(monkeypatch):
     monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
     scripts, first_added = _scattered_scripts()

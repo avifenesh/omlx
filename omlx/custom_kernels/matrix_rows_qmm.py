@@ -76,8 +76,12 @@ _SOURCE = """
     using Wide = simdgroup_matrix<float, 8, 8>;
     const int M = x_shape[0];
     const int K = x_shape[1];
+#ifdef OMLX_INDEXED
+    const int N = ids_shape[0];
+#else
     const int N = codes_shape[0];
     const int SPAN = K / S;
+#endif
     const MatrixLane at;
     const int part = int(simdgroup_index_in_threadgroup);
     const int lane = int(thread_index_in_simdgroup);
@@ -85,7 +89,12 @@ _SOURCE = """
     Wide acc[C * TILES];
     OMLX_UNROLL
     for (int i = 0; i < C * TILES; ++i) acc[i] = Wide(0.0f);
+#ifdef OMLX_INDEXED
+    // Match MLX's 128-wide stripes for the draft projection.
+    for (int k = part * 128; k < K; k += 128 * S) {
+#else
     for (int k = part * SPAN; k < (part + 1) * SPAN; k += 128) {
+#endif
         vec<T, 8> xs[TILES][2][2];
         WeightSpan<T, BITS> w[C];
         OMLX_UNROLL
@@ -95,7 +104,11 @@ _SOURCE = """
         }
         OMLX_UNROLL
         for (int c = 0; c < C; ++c) {
+#ifdef OMLX_INDEXED
+            const long n = ids[n0 + 8 * c];
+#else
             const long n = n0 + 8 * c;
+#endif
             const long group = n * (K / GS) + (k + 16 * at.row) / GS;
             w[c].read(codes + n * (K / 32 * BITS) + (k + 16 * at.row) / 32 * BITS, scales + group, biases + group);
         }
@@ -137,12 +150,12 @@ _SOURCE = """
 
 
 @functools.cache
-def _kernel():
+def _kernel(indexed=False):
     return mx.fast.metal_kernel(
-        name="omlx_matrix_rows_qmm",
-        input_names=["x", "codes", "scales", "biases"],
+        name="omlx_matrix_rows_qmm" + ("_indexed" if indexed else ""),
+        input_names=["x", "codes", "scales", "biases"] + (["ids"] if indexed else []),
         output_names=["y"],
-        header=HEADER,
+        header=HEADER + ("\n#define OMLX_INDEXED\n" if indexed else ""),
         source=_SOURCE,
     )
 
@@ -170,15 +183,22 @@ def multiply(x, codes, scales, biases, *, bits: int, group_size: int, silu: int 
     """``x`` (M, K) times affine weights (N, K) -> (M, N) in x's dtype.
 
     With ``silu`` the output is the SiLU of the product divided by it."""
-    rows, width = x.shape
-    outputs = codes.shape[0]
-    wide = outputs >= _WIDE_OUTPUTS
+    width = x.shape[1]
+    wide = codes.shape[0] >= _WIDE_OUTPUTS
     columns = 2 if wide else 1
     parts = 4 if wide else 8
     while width % (_INPUT_STEP * parts):
         parts //= 2
-    return _kernel()(
-        inputs=[x, codes, scales, biases],
+    return _launch(x, codes, scales, biases, bits, group_size, parts, columns, silu)
+
+
+def _launch(
+    x, codes, scales, biases, bits, group_size, parts, columns, silu=0, ids=None
+):
+    rows = x.shape[0]
+    outputs = codes.shape[0] if ids is None else ids.size
+    return _kernel(ids is not None)(
+        inputs=[x, codes, scales, biases] + ([ids] if ids is not None else []),
         template=[
             ("T", x.dtype),
             ("TILES", -(-rows // 8)),
@@ -193,6 +213,58 @@ def multiply(x, codes, scales, biases, *, bits: int, group_size: int, silu: int 
         output_shapes=[(rows, outputs)],
         output_dtypes=[x.dtype],
     )[0]
+
+
+@functools.cache
+def _indexed_device():
+    # The virtual Metal device uses the non-NAX 4-way split for this shape.
+    return mx.metal.is_available() and str(
+        mx.device_info().get("architecture", "")
+    ).startswith("air64_")
+
+
+def indexed_logits(hidden, head, ids):
+    """Read selected head rows directly, or return None to use the stock projection.
+
+    The vocabulary planner supplies whole tiles of in-range token IDs. MLX uses
+    a different reduction for one or two input rows and above sixteen rows.
+    """
+    width = hidden.shape[-1]
+    rows = hidden.size // width
+    if not (
+        3 <= rows <= 16
+        and width >= 1024
+        and width % (4 * _INPUT_STEP) == 0
+        and ids.ndim == 1
+        and ids.size >= _WIDE_OUTPUTS
+        and ids.size % 32 == 0
+        and ids.dtype == mx.int32
+        and head.mode == "affine"
+        and head.group_size == 64
+        and head.bits == 4
+        and head.weight.dtype == mx.uint32
+        and head.weight.ndim == 2
+        and head.weight.shape[1] * 8 == width
+        and head.scales.shape
+        == head.biases.shape
+        == (head.weight.shape[0], width // 64)
+        and hidden.dtype == head.scales.dtype == head.biases.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+        and _indexed_device()
+    ):
+        return None
+    output = _launch(
+        hidden.reshape(rows, width),
+        head.weight,
+        head.scales,
+        head.biases,
+        bits=head.bits,
+        group_size=head.group_size,
+        parts=4,
+        columns=4,
+        ids=ids,
+    )
+    return output.reshape(*hidden.shape[:-1], -1)
 
 
 def quantized_matmul(

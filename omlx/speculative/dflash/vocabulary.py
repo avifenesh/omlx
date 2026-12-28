@@ -22,9 +22,9 @@ entries and the script-neutral ones outside every range. A token outside every
 segment, or a selection that would cover most of the head anyway, scores the
 whole head.
 
-A group costs memory for its copy of the head rows. One script's group holds at
-most ``_GROUP_MAX_ROWS`` rows, and the always scored segments together at most
-``_SELECTION_MAX_VOCAB_SHARE`` of the head.
+A group costs memory for its copy of the head rows. Groups outside the leading
+script hold at most ``_GROUP_MAX_ROWS`` rows. When a large scattered group covers
+most of the vocabulary, gather the scores instead of copying the weights.
 """
 
 from __future__ import annotations
@@ -281,16 +281,28 @@ def _list_tokens(tokenizer, vocab: int) -> tuple[list[str | None], list[int]] | 
     return None
 
 
+@dataclass(frozen=True)
+class _ScoreRows:
+    """Select logits for these ids from a tile-aligned prefix of the head."""
+
+    ids: mx.array
+    stop: int
+
+
+_Operand = tuple[mx.array, mx.array, mx.array] | _ScoreRows
+
+
 @dataclass
 class Selection:
     """Head rows scored for one block.
 
     ``operands`` are the packed weight, scales and biases of each run of rows
-    and ``ids`` the token id of every logit column. ``pad`` columns of -inf
+    or the columns to select after projection. ``ids`` gives the token id of
+    every logit column. ``pad`` columns of -inf
     follow the rows. ``first_use`` is True until a block scores the selection.
     """
 
-    operands: list[tuple[mx.array, mx.array, mx.array]]
+    operands: list[_Operand]
     ids: mx.array
     rows: int
     pad: int
@@ -313,7 +325,7 @@ class DraftVocabulary:
         self._segments = segments
         self._segment_of = segment_of
         self._always = tuple(always)
-        self._operands: dict[int, list[tuple[mx.array, mx.array, mx.array]]] = {}
+        self._operands: dict[int, list[_Operand]] = {}
         self._selections: dict[tuple[int, ...], Selection | None] = {}
 
     @classmethod
@@ -380,26 +392,38 @@ class DraftVocabulary:
             vocab=self.vocab,
         )
 
-    def _segment_operands(
-        self, index: int
-    ) -> list[tuple[mx.array, mx.array, mx.array]]:
+    def _segment_operands(self, index: int) -> list[_Operand]:
         cached = self._operands.get(index)
         if cached is not None:
             return cached
         segment = self._segments[index]
         arrays = (self.head.weight, self.head.scales, self.head.biases)
+        operands: list[_Operand] = []
         if segment.ids is None:
             cuts = [slice(segment.start, segment.stop)]
         else:
             rows = mx.array(segment.ids)
-            arrays = tuple(mx.take(array, rows, axis=0) for array in arrays)
             whole_tiles = segment.rows // _KERNEL_TILE_ROWS * _KERNEL_TILE_ROWS
-            cuts = [slice(0, whole_tiles), slice(whole_tiles, segment.rows)]
-        operands = [
+            # A scattered majority would keep a second copy of most weights.
+            # Keep the short final tile on its original matmul, since moving
+            # those rows to a wide projection can change their rounding.
+            if (
+                whole_tiles > _GROUP_MAX_ROWS
+                and whole_tiles * 2 > self._segment_of.size
+            ):
+                stop = _tile_ceil(int(segment.ids[whole_tiles - 1]) + 1)
+                operands.append(_ScoreRows(rows[:whole_tiles], stop))
+                rows = rows[whole_tiles:]
+                cuts = [slice(0, segment.rows - whole_tiles)]
+            else:
+                cuts = [slice(0, whole_tiles), slice(whole_tiles, segment.rows)]
+            if rows.size:
+                arrays = tuple(mx.take(array, rows, axis=0) for array in arrays)
+        operands.extend(
             tuple(array[cut] for array in arrays)
             for cut in cuts
             if cut.stop > cut.start
-        ]
+        )
         self._operands[index] = operands
         return operands
 
@@ -415,8 +439,8 @@ class DraftVocabulary:
         The rows are scaled by ``multiplier`` and then soft-capped at ``softcap``.
         """
         head = self.head
-        parts = [
-            matrix_rows_qmm.quantized_matmul(
+        def score(weight, scales, biases):
+            return matrix_rows_qmm.quantized_matmul(
                 hidden,
                 weight,
                 scales,
@@ -425,8 +449,18 @@ class DraftVocabulary:
                 bits=head.bits,
                 mode=head.mode,
             )
-            for weight, scales, biases in selection.operands
-        ]
+
+        parts = []
+        for part in selection.operands:
+            if isinstance(part, _ScoreRows):
+                logits = matrix_rows_qmm.indexed_logits(hidden, head, part.ids)
+                if logits is None:
+                    n = part.stop
+                    full = score(head.weight[:n], head.scales[:n], head.biases[:n])
+                    logits = mx.take(full, part.ids, axis=-1)
+                parts.append(logits)
+            else:
+                parts.append(score(*part))
         logits = mx.concatenate(parts, axis=-1) * multiplier
         if softcap:
             logits = mx.tanh(logits / softcap) * softcap
