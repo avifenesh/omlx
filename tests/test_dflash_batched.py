@@ -699,6 +699,61 @@ def test_finished_request_keeps_context_at_its_fed_end():
     assert (kept.end, kept.context.shape[1]) == (8, 8)
 
 
+@pytest.mark.parametrize("release_first", [False, True])
+@pytest.mark.parametrize("tail", [3, 19])
+def test_copy_tail_reused_by_next_request(release_first, tail):
+    """The last verified copy can outlive the last call to draft()."""
+    drafter = _tiny_muse_drafter()
+    drafter._window_size = WINDOW
+    end = 8 + tail
+    raw = _captured(end + 1, seed=51)
+    tokens = list(range(100, 100 + end))
+
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
+
+    drafter.seed_request("a", rows(0, 7), position=0)
+    drafter.bind_uid("a", 1)
+    _draft_one(drafter, 1, rows(7, 8), 5)
+    for start in range(8, end, 3):
+        drafter.extend_context(SimpleNamespace(uid=1), rows(start, min(end, start + 3)))
+    if release_first:
+        drafter.release([1])
+    drafter.release_request("a", tokens)
+    if not release_first:
+        drafter.release([1])
+
+    assert drafter.prepare_request("wrong", tokens[:-1] + [0], end) == 0
+    assert drafter.prepare_request("past", tokens + [1], end + 1) == 0
+    n = min(end, drafter.ring_slots)
+    assert drafter.prepare_request("b", tokens + [1], end) == n
+    context, start = drafter._request_restored["b"]
+    assert start == end - n
+    reference = drafter.model.encoder(mx.concatenate(rows(start, end), axis=-1))
+    assert mx.allclose(context, reference, atol=1e-5)
+    drafter.bind_uid("b", 2)
+    restored = _draft_one(drafter, 2, rows(end, end + 1), 7)
+    fresh = _tiny_muse_drafter()
+    fresh._window_size = WINDOW
+    fresh.seed(9, rows(0, end))
+    assert restored == _draft_one(fresh, 9, rows(end, end + 1), 7)
+    assert not drafter._released
+
+
+def test_copy_tail_omitted_when_request_stops_before_its_end():
+    """Only the preceding projection is known to belong to the shorter reply."""
+    drafter = _tiny_drafter()
+    drafter.seed_request("a", _captured(7, seed=52), position=0)
+    drafter.bind_uid("a", 1)
+    _draft_one(drafter, 1, _captured(1, seed=53), 5)
+    drafter.extend_context(SimpleNamespace(uid=1), _captured(4, seed=54))
+    drafter.release([1])
+    tokens = list(range(10))
+    drafter.release_request("a", tokens)
+    assert drafter.prepare_request("b", tokens, 10) == 0
+    assert drafter.prepare_request("c", tokens, 8) == 8
+
+
 def test_released_context_is_dropped_once_its_request_is_gone():
     """A row the batch removes after its request finished, or a request that
     finishes without tokens, leaves no released context behind."""

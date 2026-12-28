@@ -67,6 +67,16 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    # The end of the latest verified copy. Ordinary observations can
+    # advance end further while drafting is off.
+    copy_end: int | None = None
+
+
+@dataclass
+class _ReleasedContext:
+    history: list[mx.array]
+    end: int
+    copy_tail: tuple[mx.array, int] | None = None
 
 
 @dataclass
@@ -180,7 +190,7 @@ class DFlashDrafter:
         self._uid_requests: dict[Any, str] = {}
         # Contexts of rows the batch released, until the scheduler names
         # their tokens, and of finished requests kept for prefix hits.
-        self._released: OrderedDict[Any, tuple[list[mx.array], int]] = OrderedDict()
+        self._released: OrderedDict[Any, _ReleasedContext] = OrderedDict()
         self._kept: OrderedDict[str, _KeptContext] = OrderedDict()
         # Row order of the generation batch whose ordinary decode step is
         # running, so a plain forward can be attributed to rows.
@@ -513,6 +523,23 @@ class DFlashDrafter:
             self._queue(row, seed)
         self._bound_pending(row)
 
+    def _release_context(self, row: _RowContext) -> _ReleasedContext | None:
+        if not row.history or row.history_end is None:
+            return None
+        saved = _ReleasedContext(row.history, row.history_end)
+        # A run of verified prompt copies can finish the request before
+        # draft() consumes their captured rows. Project that suffix once.
+        if row.pending and row.end is not None and row.end == row.copy_end:
+            hidden = (
+                row.pending[0]
+                if len(row.pending) == 1
+                else mx.concatenate(row.pending, axis=1)
+            )
+            tail = variants.project_context(self.model, hidden)
+            mx.async_eval(tail)
+            saved.copy_tail = (tail, row.end)
+        return saved
+
     def release_request(
         self,
         request_id: str,
@@ -532,12 +559,20 @@ class DFlashDrafter:
             return
         row = self._rows.get(uid)
         if row is not None:
-            released = (row.history, row.history_end) if row.history else None
+            released = self._release_context(row)
         if released is None:
             return
-        history, end = released
-        if end is None or end > len(tokens):
+        history, end = released.history, released.end
+        if end > len(tokens):
             return
+        # A scheduler stop may have shortened the reply in the output queue.
+        if released.copy_tail is not None:
+            tail, copy_end = released.copy_tail
+            if copy_end <= len(tokens):
+                history = (
+                    [tail] if tail.shape[1] == self.ring_slots else [*history, tail]
+                )
+                end = copy_end
         context = history[0] if len(history) == 1 else mx.concatenate(history, axis=1)
         if int(context.shape[1]) > self.ring_slots:
             context = mx.contiguous(context[:, -self.ring_slots :])
@@ -586,8 +621,11 @@ class DFlashDrafter:
                 continue
             self._detach_cohort()
             # Keep the context only while its request can still claim it.
-            if row.history and uid in self._uid_requests:
-                self._released[uid] = (row.history, row.history_end)
+            if uid in self._uid_requests:
+                saved = self._release_context(row)
+                if saved is None:
+                    continue
+                self._released[uid] = saved
                 while len(self._released) > _RELEASED_ROWS:
                     self._released.popitem(last=False)
 
@@ -712,7 +750,10 @@ class DFlashDrafter:
 
     def extend_context(self, state, captured) -> None:
         """Queue committed rows as context without drafting a block."""
-        self.seed(state.uid, captured)
+        if captured:
+            self.seed(state.uid, captured)
+            row = self._rows[state.uid]
+            row.copy_end = row.end
 
     def adopt_predraft(self, state, count: int) -> None:
         """Commit the queued block: ``count`` verify rows entered the context."""
