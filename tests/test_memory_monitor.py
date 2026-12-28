@@ -436,6 +436,46 @@ class TestEstimatePrefillPeakBytes:
         scores = m._estimate_sdpa_activation_bytes(chunk, kv) - out
         assert scores == n_q * chunk * kv * 2
 
+    def test_short_affine_tail_prices_one_live_head_at_long_context(self, monkeypatch):
+        monkeypatch.delenv("MLX_SDPA_BLOCKS", raising=False)
+        monitor = MemoryMonitor(None, eviction_enabled=False)
+        monitor.set_model_info(
+            num_layers=52,
+            num_kv_heads=2,
+            head_dim=128,
+            num_attention_heads=32,
+            affine_prefill=True,
+        )
+        tokens = 260736
+        unpacked = 2 * tokens * 128 * 4
+        scores = 32 * 2 * tokens * 4
+        io = 2 * 32 * 2 * 128 * 4
+        assert (
+            monitor.estimate_chunk_transient_bytes(2, tokens) == unpacked + scores + io
+        )
+        assert monitor.estimate_chunk_transient_bytes(5, tokens) >= 2 * unpacked
+
+    @pytest.mark.parametrize("override,blocks", [(None, 128), ("129", 160)])
+    def test_short_affine_tail_prices_vector_reduction(
+        self, monkeypatch, override, blocks
+    ):
+        if override is None:
+            monkeypatch.delenv("MLX_SDPA_BLOCKS", raising=False)
+        else:
+            monkeypatch.setenv("MLX_SDPA_BLOCKS", override)
+        monitor = MemoryMonitor(None, eviction_enabled=False)
+        monitor.set_model_info(
+            num_layers=52,
+            num_kv_heads=2,
+            head_dim=128,
+            num_attention_heads=32,
+            affine_prefill=True,
+        )
+        kv = 2 * 2 * 2048 * 128 * 4
+        partials = 32 * 2 * blocks * (128 + 2) * 4
+        io = 2 * 32 * 2 * 128 * 4
+        assert monitor.estimate_chunk_transient_bytes(2, 2048) == kv + partials + io
+
     def test_sdpa_fallback_accounts_for_cached_kv_span(self):
         """Regression for M3: SDPA fallback spans the FULL prompt (cached + new),
         not just new_tokens. A heavily-cached long-context request previously

@@ -13,6 +13,7 @@ Key features:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -76,6 +77,32 @@ def qwen4_gathered_prefill_route(
 
 _SDPA_FULL_SUPPORTED_HEAD_DIMS = frozenset({64, 72, 80, 96, 128})
 _SDPA_VECTOR_SUPPORTED_HEAD_DIMS = frozenset({64, 96, 128, 256})
+
+
+def _affine_vector_scratch(heads, kv_heads, dim, rows, tokens):
+    """Upper bound for MLX Metal's two-pass vector SDPA with FP32 inputs."""
+    if dim not in _SDPA_VECTOR_SUPPORTED_HEAD_DIMS or not heads or not kv_heads:
+        return 0
+    # The vector kernel accepts at most 32 query rows per KV head.
+    rows = min(rows, _SDPA_VECTOR_QUERY_TOKEN_THRESHOLD, 32 * kv_heads // heads)
+    # MLX 0.33 chooses the block count by device and visible key count.
+    # Cover all device families without querying Metal from the scheduler.
+    blocks = 128
+    if tokens >= 65536:
+        blocks = 1024
+    elif tokens >= 16384:
+        blocks = 512
+    elif tokens > 8192:
+        blocks = 256
+    try:
+        override = int(os.environ.get("MLX_SDPA_BLOCKS", "0"))
+    except ValueError:
+        override = 0
+    blocks = max(blocks, ((override + 31) // 32) * 32)
+    # Partial output, sum and maximum for each block.
+    return heads * rows * blocks * (dim + 2) * 4
+
+
 # Default bytes/elem for the materialized unfused score matrix when the model's
 # compute dtype is unknown. MLX softmax accumulates in fp32, but the dominant
 # scratch buffer is allocated at the model's compute dtype, not fp32 — measured
@@ -964,14 +991,20 @@ class MemoryMonitor:
             return scratch + profile.estimate_prefill_transient_bytes(n_tokens, kv_len)
         transient = self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
         if self._affine_prefill and n_tokens > 0 and kv_len > 0:
-            from .affine4 import _MAX_SCORE_ELEMENTS
+            from .affine4 import _MAX_SCORE_ELEMENTS, _unpacked_kv_elements
 
             heads = self._num_attention_heads or self._num_kv_heads or 0
             kv_heads = self._num_kv_heads or 0
             dim = self._head_dim or 0
             rows = max(1, _MAX_SCORE_ELEMENTS // max(1, heads * kv_len))
-            scores = heads * min(n_tokens, rows) * kv_len * 4
-            unpacked_kv = 2 * kv_heads * kv_len * dim * 4
+            tile = min(n_tokens, rows)
+            scores = max(
+                heads * tile * kv_len * 4,
+                _affine_vector_scratch(heads, kv_heads, dim, tile, kv_len),
+            )
+            unpacked_kv = (
+                _unpacked_kv_elements(n_tokens, kv_len, kv_heads, dim, dim) * 4
+            )
             query_and_output = 2 * heads * n_tokens * dim * 4
             transient = max(transient, unpacked_kv + scores + query_and_output)
         return transient + scratch

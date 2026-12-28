@@ -534,6 +534,101 @@ def test_final_layer_prefill_output_stays_lazy(monkeypatch):
     assert mx.array_equal(lazy, eager).item()
 
 
+@pytest.mark.parametrize("codec_class", [Affine4Codec, Affine8Codec])
+def test_short_portable_dequantize_without_code_buffer(monkeypatch, codec_class):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal fallback")
+    codec = codec_class(128)
+    raw = codec.quantize(random((2, 3, 257, 128), seed=19))
+    state = TurboQuantMSEState(raw.norms[:, ::2], raw.indices[:, ::2])
+    expected = codec._codes(state) * state.norms[..., None]
+
+    def full_buffer(*args):
+        pytest.fail("unpacked all codes before applying scales")
+
+    monkeypatch.setattr(affine4, "_dequantize_rotated_kernel", lambda *a: None)
+    monkeypatch.setattr(codec, "_codes", full_buffer)
+    close(codec.dequantize_rotated(state), expected, 0, 0)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+@pytest.mark.parametrize("rows", [1, 2, 4])
+def test_short_fallback_bounds_unpacked_heads(monkeypatch, cache_class, rows):
+    dim, tokens, heads = 128, 257, 3
+    cache = cache_class()
+    cache.update_and_fetch(
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
+    )
+    q = random((1, heads * 4, rows, dim), mx.bfloat16, 2)
+    mask = random((1, heads * 4, rows, tokens), seed=3) > 0
+    sinks = random((heads * 4,), seed=4)
+    expected = dense(cache, q, mask, sinks)
+    monkeypatch.setattr(affine4, "_native_attention", lambda *a, **kw: None)
+    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 2 * 2 * dim * tokens)
+    original = Affine4Codec.dequantize_rotated
+    unpacked = []
+    retired = []
+    sync = mx.synchronize
+
+    def count(self, state, *args):
+        unpacked.append(state.indices.shape[1])
+        return original(self, state, *args)
+
+    def retire(*args, **kwargs):
+        sync(*args, **kwargs)
+        retired.append(len(unpacked))
+
+    monkeypatch.setattr(mx, "synchronize", retire)
+    monkeypatch.setattr(Affine4Codec, "dequantize_rotated", count)
+    actual = cache.attention(q, scale=dim**-0.5, mask=mask, sinks=sinks)
+    close(actual, expected, atol=1e-2)
+    assert unpacked == [2, 2, 1, 1]
+    if mx.default_device() == mx.gpu:
+        assert 2 in retired and 4 in retired
+
+
+def test_short_fallback_masked_groups_use_only_their_query_heads(monkeypatch):
+    dim, tokens = 128, 257
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, tokens, dim), mx.bfloat16),
+        random((1, 2, tokens, dim), mx.bfloat16, 1),
+    )
+    q = random((1, 32, 4, dim), mx.bfloat16, 2)
+    mask = mx.arange(tokens)[None, None, None, :] >= 7
+    expected = dense(cache, q, mask)
+    monkeypatch.setattr(affine4, "_native_attention", lambda *a, **kw: None)
+    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 2 * dim * tokens)
+    widths = []
+    original = mx.fast.scaled_dot_product_attention
+
+    def record(q, k, v, **kwargs):
+        widths.append((q.shape[1], k.shape[1], v.shape[1]))
+        return original(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
+    actual = cache.attention(q, scale=dim**-0.5, mask=mask)
+    close(actual, expected, atol=1e-2)
+    assert widths == [(16, 1, 1), (16, 1, 1)]
+
+
+@pytest.mark.parametrize("extra", ["query", "mask", "sink"])
+def test_short_fallback_rejects_extra_heads_before_slicing(monkeypatch, extra):
+    dim, tokens = 64, 257
+    cache = Affine4KVCache()
+    cache.update_and_fetch(
+        random((1, 2, tokens, dim)), random((1, 2, tokens, dim), seed=1)
+    )
+    q = random((1, 9 if extra == "query" else 8, 2, dim), seed=2)
+    mask = mx.ones((1, 9, 2, tokens), mx.bool_) if extra == "mask" else None
+    sinks = mx.zeros((9,)) if extra == "sink" else None
+    monkeypatch.setattr(affine4, "_native_attention", lambda *a, **kw: None)
+    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 2 * dim * tokens)
+    with pytest.raises(ValueError):
+        mx.eval(cache.attention(q, scale=dim**-0.5, mask=mask, sinks=sinks))
+
+
 @pytest.mark.parametrize(
     "heads,tokens,rows,evaluated",
     [(2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],

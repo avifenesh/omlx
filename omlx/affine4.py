@@ -61,6 +61,18 @@ _FUSED_QUANTIZE_LAUNCHABLE = {}
 _DEQUANTIZE_LAUNCHABLE = {}
 
 
+def _unpacked_kv_elements(rows, tokens, kv_heads, key_dim, value_dim):
+    """FP32 elements live together when native attention is unavailable."""
+    per_head = tokens * (key_dim + value_dim)
+    full = kv_heads * per_head
+    # MLX's affine unpack requires a complete group of 32 channels.
+    if rows > 4 or key_dim % 32 or value_dim % 32:
+        return full
+    # A short tail can work one GQA group at a time. Keep the bound
+    # monotone when the number of complete heads per pass changes.
+    return min(full, max(_MAX_SCORE_ELEMENTS, per_head))
+
+
 @cache
 def _dequantize_rotated_kernel(bits: int = _BITS):
     if not (hasattr(mx, "metal") and mx.metal.is_available()):
@@ -234,6 +246,24 @@ class Affine4Codec:
                 if is_command_buffer_error(error):
                     raise
                 _DEQUANTIZE_LAUNCHABLE[signature] = False
+        if mx.default_device() == mx.gpu and self.dim % 32 == 0 and state.norms.size:
+            # Flipping the sign bit offsets each signed code by the midpoint.
+            # MLX can subtract it during unpack, without a full array of codes.
+            midpoints = 0x88888888 if self.bits == 4 else 0x80808080
+            scales = mx.broadcast_to(
+                state.norms.astype(mx.float32)[..., None],
+                (*state.norms.shape, self.dim // 32),
+            )
+            output = mx.dequantize(
+                state.indices ^ mx.array(midpoints, mx.uint32),
+                scales,
+                self.minimum_code * scales,
+                group_size=32,
+                bits=self.bits,
+            ).astype(dtype)
+            if output.nbytes > _MAX_LAZY_UNPACKED_BYTES:
+                mx.eval(output)
+            return output
         return (self._codes(state) * state.norms.astype(mx.float32)[..., None]).astype(
             dtype
         )
@@ -1744,9 +1774,12 @@ class Affine4KVCache(TurboQuantKVCache):
             )
         return query_dim == value_dim and query_dim in (64, 72, 80, 96, 128, 192, 256)
 
-    def _portable_attention(self, queries, keys, values, scale, mask, sinks):
+    def _portable_attention(
+        self, queries, keys, values, scale, mask, sinks, *, score_heads=None
+    ):
         batch, heads, query_length, _ = queries.shape
         tokens = keys.shape[-2]
+        heads = score_heads or heads
         step = max(1, _MAX_SCORE_ELEMENTS // max(1, batch * heads * tokens))
         sinks = None if sinks is None else sinks.astype(queries.dtype)
         if query_length <= step:
@@ -1782,6 +1815,73 @@ class Affine4KVCache(TurboQuantKVCache):
             mx.eval(output)
             outputs.append(output)
         return mx.concatenate(outputs, axis=-2)
+
+    def _attention_by_head(self, queries, keys, values, scale, mask, sinks, step):
+        heads = keys.norms.shape[-2]
+        query_heads = queries.shape[1]
+        # Validate before slicing. Otherwise an extra head or sink is lost and
+        # the individual SDPA calls can each see a valid but incomplete group.
+        if query_heads % heads or values.norms.shape[-2] != heads:
+            raise ValueError("Incompatible query and KV head counts")
+        if sinks is not None and sinks.shape != (query_heads,):
+            raise ValueError("Expected one attention sink per query head")
+        if (
+            isinstance(mask, mx.array)
+            and mask.ndim >= 3
+            and mask.shape[-3] not in (1, query_heads)
+        ):
+            raise ValueError("Attention mask does not broadcast to the query heads")
+        repeats = query_heads // heads
+        rotated = self.key_codec.prepare_queries(queries)
+        pieces = []
+        # MLX can use a different reduction for a single KV head. For two
+        # heads, keep the original split kernel using a zero-stride KV view.
+        mirror = (
+            mx.default_device() == mx.gpu
+            and queries.shape[0] == 1
+            and heads == 2
+            and sinks is None
+            and not isinstance(mask, mx.array)
+            and not isinstance(self, BatchAffine4KVCache)
+            and query_heads * queries.shape[2] * _state_length(keys)
+            <= _MAX_SCORE_ELEMENTS
+        )
+
+        def unpack(codec, state, group):
+            packed = TurboQuantMSEState(state.norms[:, group], state.indices[:, group])
+            data = codec.dequantize_rotated(packed)
+            if mirror:
+                return mx.broadcast_to(data, (1, heads, *data.shape[2:]))
+            return data
+
+        for start in range(0, heads, step):
+            end = min(start + step, heads)
+            group = slice(start, end)
+            rows = slice(start * repeats, end * repeats)
+            group_mask = mask
+            if isinstance(mask, mx.array) and mask.ndim >= 3 and mask.shape[-3] > 1:
+                group_mask = mask[..., rows, :, :]
+            part = self._portable_attention(
+                rotated if mirror else rotated[:, rows],
+                unpack(self.key_codec, keys, group),
+                unpack(self.value_codec, values, group),
+                scale,
+                group_mask,
+                None if sinks is None else sinks[rows],
+                score_heads=query_heads,
+            )
+            if mirror:
+                part = part[:, rows]
+            # Retire this group's unpacked K/V before constructing the next.
+            mx.eval(part)
+            if mx.default_device() == mx.gpu:
+                # Metal retains input buffers through the completion handlers.
+                # A ready output alone does not bound the live working set.
+                mx.synchronize()
+            pieces.append(mx.array(part))
+        return self.value_codec._rotate_inverse(mx.concatenate(pieces, axis=1)).astype(
+            queries.dtype
+        )
 
     def attention(
         self,
@@ -1867,6 +1967,22 @@ class Affine4KVCache(TurboQuantKVCache):
             output = mx.array(output)
             mx.eval(output)
             return output
+        heads = keys_state.norms.shape[-2]
+        tokens = _state_length(keys_state)
+        width = self.key_codec.dim + self.value_codec.dim
+        limit = _unpacked_kv_elements(
+            queries.shape[-2], tokens, heads, self.key_codec.dim, self.value_codec.dim
+        )
+        if heads * tokens * width > limit:
+            return self._attention_by_head(
+                queries,
+                keys_state,
+                values_state,
+                scale,
+                mask,
+                sinks,
+                limit // (tokens * width),
+            )
         rotated_keys = self.key_codec.dequantize_rotated(keys_state)
         rotated_values = self.value_codec.dequantize_rotated(values_state)
         rotated_output = self._portable_attention(
