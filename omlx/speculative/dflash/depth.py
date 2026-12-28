@@ -730,6 +730,24 @@ class ConfidenceSizer:
             known[1] += 1
         else:
             return None
+        if (
+            self.reads
+            and self.greedy
+            and not wide
+            and self.max_depth > self.base_depth >= 2
+            and depth == 1
+            and table[1][1] == self.READ_ROOM_SAMPLES
+        ):
+            # We probe two before one. A slow start can make two lose even
+            # with perfect drafts (three tokens against two). Give it one
+            # fresh probe window when the first measurements of one land.
+            two = table.get(2)
+            if (
+                two is not None
+                and two[1] == self.READ_ROOM_SAMPLES
+                and 2 * two[0] >= 3 * table[1][0]
+            ):
+                del table[2]
         return ms
 
     def _calibrate(self, shares, block) -> None:

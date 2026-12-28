@@ -984,3 +984,80 @@ def test_a_draft_tree_is_grown_and_widened_where_it_pays(cheap):
     assert after(1, 1, 1, 0) == (cheap, cheap)
     assert after(3) == (True, cheap)
     assert after(7) == (True, True)
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        [1793, 829, 193, 193, 193],
+        [1940, 1673, 1664, 1186, 193],
+        [1800, 1000, 1000, 1000, 1000],
+    ],
+)
+def test_greedy_reads_recover_after_slow_start(monkeypatch, initial):
+    elapsed = 0.0
+    clock = SimpleNamespace(monotonic=lambda: elapsed)
+    monkeypatch.setattr(draft_depth, "time", clock)
+    stats = SizerStats()
+    sizer = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True, context=260354)
+    conf = [1.0, 1.0] + [0.0] * 5
+    prior = None
+    costs = iter(initial)
+    for _ in range(16):
+        sizer.begin(prior, len(conf))
+        depth = sizer.choose(conf)
+        assert depth in (1, 2)
+        elapsed += (next(costs, 193) if depth == 2 else 158) / 1000
+        sizer.note(depth, depth)
+        prior = conf
+
+    follow = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True, context=260572)
+    follow.begin(None, len(conf))
+    assert follow.choose(conf) == 2
+    narrow, _ = stats.table(follow.context)
+    assert narrow[2][0] == pytest.approx(193.0)
+    assert narrow[2][1] >= follow.READ_ROOM_SAMPLES
+
+
+def test_greedy_reads_retry_at_most_once_without_forcing_a_second_token():
+    stats = SizerStats()
+    sizer = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True)
+    cycles, wide = stats.table(0)
+    cycles[2] = [150.0, sizer.READ_ROOM_SAMPLES]
+    wide[2] = [190.0, sizer.READ_ROOM_SAMPLES]
+    sizer._seen.add((False, 1))
+    for _ in range(sizer.READ_ROOM_SAMPLES):
+        sizer._timed(False, 1, 100.0)
+    assert 2 not in cycles
+    assert wide[2] == [190.0, sizer.READ_ROOM_SAMPLES]
+    assert sizer.choose([1.0] + [0.0] * 6) == 1
+
+    # A real cost difference survives the second window and future requests.
+    cycles[2] = [160.0, sizer.READ_ROOM_SAMPLES]
+    for _ in range(12):
+        sizer._timed(False, 1, 100.0)
+    assert cycles[2] == [160.0, sizer.READ_ROOM_SAMPLES]
+    follow = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True)
+    follow.begin(None, 7)
+    assert follow.choose([1.0, 1.0] + [0.0] * 5) == 1
+
+
+@pytest.mark.parametrize(
+    "greedy,reads,wide,ms,count",
+    [
+        (False, True, False, 200.0, 4),
+        (True, False, False, 200.0, 4),
+        (True, True, True, 200.0, 4),
+        (True, True, False, 149.0, 4),
+        (True, True, False, 200.0, 5),
+        (True, True, False, 200.0, 3),
+    ],
+)
+def test_costs_outside_the_initial_greedy_probe_stay(greedy, reads, wide, ms, count):
+    stats = SizerStats()
+    sizer = ConfidenceSizer(stats, 15, 7, greedy=greedy, reads=reads)
+    cycles = stats.table(0)[int(wide)]
+    cycles[2] = [ms, count]
+    for _ in range(1 + sizer.READ_ROOM_SAMPLES):
+        sizer._timed(wide, 1, 100.0)
+    assert cycles[2] == [ms, count]
